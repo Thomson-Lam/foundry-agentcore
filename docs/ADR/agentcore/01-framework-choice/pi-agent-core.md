@@ -2,7 +2,7 @@
 
 This architecture decision record details framework choice and rationale regarding designing and building the core product revolving around Foundry's core FDD drafting product workflow.
 
-Decision: 
+## decisions
 
 - Use `pi-agent-core` with `pi-ai` as the core agent runtime 
 - build a custom harness around `pi-agent-core`, treat `pi-agent-core` as a managed agent runtime under our wrapper. This custom harness is limited to:
@@ -10,7 +10,7 @@ Decision:
   - Running agent loops and workflows tailored to our use cases while sharing the same underlying backbone runtime 
   - Action authorization & execution 
   - Deeper integration with our infrastructure 
-- **abandon MCP Apps** in favor of custom widgets 
+- **abandon MCP Apps** in favor of custom widgets (see `04-interactive-agents/`)
 
 `pi-agent-core` slightly compromises initial time to feature compared to other agent platforms like Mastra or LangGraph because we need to build a thin domain-specific runtime around it tailored to our use case.
 
