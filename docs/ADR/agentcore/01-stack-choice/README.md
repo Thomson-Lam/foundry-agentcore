@@ -4,7 +4,7 @@ This architecture decision record details framework choice and rationale regardi
 
 ## decisions
 
-- Use `pi-agent-core` with `pi-ai` as the core agent runtime 
+- Use `pi-agent-core` with `pi-ai` served with Node through Typescript and Zod for API requests.
 - build a custom harness around `pi-agent-core`, treat `pi-agent-core` as a managed agent runtime under our wrapper. This custom harness is limited to:
   - A bounded runner 
   - Running agent loops and workflows tailored to our use cases while sharing the same underlying backbone runtime 
@@ -80,10 +80,19 @@ Because the 23 items are not merely a static pipeline and form a changing task e
 
 This justifies the use of bounded autonomous agents with the appropriate policy based action scopes, sandboxing, guardrails and telemetry, rather than a fully static and deterministic workflow where the incoming data and schema is fully locked down and almost always guaranteed to be the same.
 
+## runtime rationale 
+
+Building a low maintenance cost agent framework in PHP to serve is out of scope for us, so our viable options are between Node and Python for an agent runtime. Node was chosen over Python because:
+
+1. Node supports high-concurrency, non-blocking I/O for agent harnesses which are 99% I/O bound, vs. Python which due to the GIL, needs `asyncio`.
+2. Native JSON support with mature E2E compile-time and runtime type safety (Typescript + Zod).
+3. Both the frontend and agent runtime can use the same language and runtime, which reduces unknowns.
+
 ## framework rationale 
 
 - core OpenAI, Anthropic SDKs and Google ADK are ruled out as the common runtime because they would require us to implement and maintain provider-specific streaming, tool call, reasoning, error, and message-commpatibility behavior Pi-AI already normalizes.
 - Langchain, Railtown, Mastra and CrewAI are ruled out due to strong abstractions and assumptions regarding the operation model; committing to a framework with strong opinions makes it hard to build the product further at the cost of faster MVP time.
+- Vercel AI SDK was considered but ultimately not chosen because they introduce their own streaming protocol, and is geared towards quick time to feature for single session AI agents rather than long running agents with custom widgets.
 
 ## Pi vs LangGraph
 
@@ -98,9 +107,9 @@ Pi fits better than Langgraph because the workflow is data-driven rather than to
 - Interrupt nodes for founder or attorney input.
 - Supervisor nodes around ReAct agents.
 
-That can work, but the graph eventually becomes a second representation of the product’s domain state.
+Which will definitely work out of the box initially. But the graph eventually becomes a second representation of the product’s domain state.
 
-The natural abstraction here is instead:
+The best abstraction for our use case should instead be:
 
 ```text
 FDD requirement manifest

@@ -22,47 +22,49 @@ rationale detailing designing and building the agent runtime taking into account
 - Be able to implement evals and telemetry into the system easily.
 - Support both autonomous and interactive agents without drawbacks.
 
-## Proposed separation of concerns
+## Architecture Proposal
 
-```
-                        ┌──────────────────────────┐
-                        │ Existing SQL database    │
-                        │ domain source of truth   │
-                        └────────────▲─────────────┘
-                                     │ Laravel-only DB access
-                                     │
-┌──────────┐     ┌───────────────────┴───────────────────────┐
-│ Frontend │────▶│ Laravel backend                           │
-└──────────┘     │                                           │
-                 │ • user/tenant authorization               │
-                 │ • business rules                          │
-                 │ • workflow and conversation records       │
-                 │ • evidence/claim/action ledger APIs       │
-                 └──────────────┬────────────────────────────┘
-                                │ invokes via Restate HTTP ingress
-                                ▼
-                 ┌───────────────────────────────────────────┐
-                 │ Restate Server (& durable storage)        │
-                 │                                           │
-                 │ • retries and timers                      │
-                 │ • workflow lifecycle                      │
-                 │ • cancellation/signals                    │
-                 │ • durable execution journal               │
-                 │ • activation scheduling                   │
-                 └──────────────┬────────────────────────────┘
-                                │ proxies to your service
-                                ▼
-                 ┌───────────────────────────────────────────┐
-                 │ Node agent (micro)service                 │
-                 │                                           │
-                 │ • PiAgentCoreAdapter                      │
-                 │ • AgentActivationPort                     │
-                 │ • autonomous durable worker handlers      │
-                 │ • ActionExecutor PHP client               │
-                 └───────────────────────────────────────────┘
+
+```text
+                        ┌──────────────────────────┐     ┌──────────────────────────┐
+                        │ Existing SQL database    │     │ Session (blob) storage   │
+                        │ domain source of truth   │     │ full agent sessions      │
+                        └────────────▲─────────────┘     └────────────▲─────────────┘
+                                     │ Laravel-only DB access         │ session read/write
+                                     └──────────────────┬─────────────┘
+                                                        │
+┌──────────┐     ┌──────────────────────────────────────┴────┐◀──────────────────────────┐
+│ Frontend │────▶│ Laravel backend                           │                           │
+└────┬─────┘     │                                           │                           │ cooperative update 
+     │           │ • user/tenant authorization               │                           │
+     │           │ • business rules                          │                           │
+     │           │ • workflow and conversation records       │                           │
+     │           │ • evidence/claim/action ledger APIs       │                           │
+     │           └──────────────────────┬────────────────────┘                           │
+     │                                  │ invokes via Restate HTTP ingress               │
+     │                                  ▼                                                │
+     │           ┌───────────────────────────────────────────┐                           │
+     │           │ Restate Server (& durable storage)        │                           │
+     │           │                                           │                           │
+     │           │ • retries and timers                      │                           │
+     │           │ • workflow lifecycle                      │                           │
+     │           │ • cancellation/signals                    │                           │
+     │           │ • durable execution journal               │                           │
+     │           │ • activation scheduling                   │                           │
+     │           └──────────────────────┬────────────────────┘                           │
+     │                                  │ proxies to agent runtime                       │
+     │                                  ▼                                                │
+     │                 ┌───────────────────────────────────────────┐                     │
+     └─── SSE (JWT) ──▶│ Node agent (micro)service                 │─────────────────────┘
+                       │                                           │
+                       │ • PiAgentCoreAdapter                      │
+                       │ • AgentActivationPort                     │
+                       │ • autonomous durable worker handlers      │
+                       │ • ActionExecutor PHP client               │
+                       └───────────────────────────────────────────┘
 ```
 
-The resulting ownership boundary is:
+The resulting ownership boundary between all application servers is:
 
 ```text
 Laravel
@@ -90,27 +92,51 @@ Node
 └── Executes tools through Laravel APIs
 ```
 
-- Laravel decides what is true and permitted, and all access to LLM agents sit behind the Laravel backend.
+- Laravel decides what is true and permitted, and all access to LLM agents are gated by the Laravel backend and the corresponding auth needed to access them.
 - The durable platform decides what execution should resume.  
 - Node connects those responsibilities as the dumb executor without owning the product database, because we should separate the agentic application from the business logic.
 
-3 types of logs are produced from this architecture:
+TODO: Decide on blob storage solution with Jef.
+
+3 different types of outputs are produced from this architecture:
 
 1. durable execution journal maintained by Restate for crash proof durable execution of autonomous workflows. 
-2. Tokens streamed from the working agent  
-3. domain data - customer resources, evidence, claims, approvals, workflow statuses for both autonomous and interactive agents.
+2. Runtime Execution Telemetry (see `03-agent-telemetry/`)
+3. domain data - customer resources, evidence, claims, approvals, workflow statuses for both autonomous and interactive agents.; deferred for MVP
+4. The full session data - for both autonomous workflows and chat agents 
 
 | Event category | Destination | Examples |
 |---|---|---|
-| **Transient Pi streaming events** | Browser/telemetry | text deltas, thinking updates, tool progress |
-| **Durable-platform execution history** | Restate | activation started, retry scheduled, timer fired, cancellation received |
-| **Product-domain audit events** | Laravel/database | claim proposed, evidence recorded, action authorized, confirmation requested |
+| **Runtime execution telemetry (2)** | Node -> Laravel -> DB | text deltas, thinking updates, tool progress |
+| **Durable-platform execution history (1)** | Restate | activation started, retry scheduled, timer fired, cancellation received |
+| **Product-domain audit events (3)** | Node -> Laravel -> database | claim proposed, evidence recorded, action authorized, confirmation requested |
+| **Full session data (4)** | Node (-> Laravel (TBD) ->) blob storage | the full conversation and session history of a chat agent |
+
+### Storage Architecture Design 
+
+We put application data that is frequently queried such as user data, runtime execution telemetry data (under the assumption that we will build simple telemetry to monitor execution for the time being until there is a need to migrate both DB and UI/application code for telemetry to somewhere else) into the SQL DB and complete serialized sessions in blob/document storage (TBD).
+
+```text
+Node agent runtime
+├── Existing Pi hooks/lifecycle boundaries
+│   └── POST application-defined trace payloads to Laravel
+│       └── SQL
+│
+└── Complete serialized Pi session
+    └── Blob/document storage
+```
+
+- **SQL**: At the existing lifecycle boundaries—agent start/end, model request, tool call, failure—the Node runtime creates its own payload and POSTs it to Laravel. We are not persisting raw Pi event objects or translating the streamed events; we are also not adopting OTel and Phoenix, or a completely separate (in both code and production deployment) telemetry pipeline. The goal is to build lightweight and simple but closely integrated telemetry into the MVP infrastructure. One run query followed by its ordered events produces the execution trace, and no tables per model/tool/event type and no complex joins.
+  - **constraints**: Use an idempotent event ID or unique `(run_id, sequence)` because cooperative updates may be retried.
+- We can store the complete (and large) serialized session as one opaque document, ie. `sessions/{session_id}.json`, which contains the full ordered conversation/session history in the format required to restore or display it, with SQL only storing the locator/key for the file.
+
+NOTE: Pi coding agent natively uses `.jsonl` with built in `/tree`; we can consider re-using that framework for controlled section management needed for the chat agents.
 
 ## Restate Durable Execution Specifications for autonomous workflows
 
 ### What is durable execution and why do we need it for our autonomous workflow?
 
-**Durable execution** means every step your agent takes (LLM calls, tool executions, decisions) is recorded in a **journal**. 
+**Durable execution** means every step taken (in this case, each agent being run orchestrated/run by the runner) is recorded in a **journal**. 
 
 If the process crashes mid-run:
 
@@ -158,7 +184,7 @@ async function runKnowledgeIngestionWorkflow(
   workflowId: string,
 ): Promise<void> {
   await runAgentA(workflowId); // runAgent --> light wrapper around pi-agent-core's ReAct loop
-  await checkIntermediateState(workflowId);
+  await checkIntermediateState(workflowId); 
   await runAgentB(workflowId);
   await checkIntermediateState(workflowId);
   await runAgentC(workflowId);
@@ -220,7 +246,6 @@ That is a design choice, and because:
 - Repeated action requests will likely use idempotency keys.
 - The new activation observes completed evidence.
 - The agent replans from the current state.
-
 
 ### Rationale for runner-level durability over durable agent instances
 
@@ -287,7 +312,7 @@ Autonomous Agent A, B, and C should not primarily communicate through session tr
 Agent A transcript → Agent B transcript → Agent C transcript
 ```
 
-They should communicate through the blackboard:
+They should not communicate directly at all, and context should be managed through our own application state from passing the work of one agent to the other (ie., after searching the web, maintain this context as state for the next agent, not let one agent talk to the other agent). This is because the nature of the autonomous workflow we are building mainly consists of sequential operations, and parallel or nested subagents introduce diminishing returns such as higher orchestration complexities.
 
 ```text
 Agent A
@@ -297,7 +322,7 @@ Agent A
   → Agent C reads updated projection
 ```
 
-Each bounded agent receives:
+Each bounded agent receives the following:
 
 - Current task.
 - Relevant resources.
@@ -315,7 +340,7 @@ It does not need the complete conversational reasoning of earlier agents, so per
 
 1. Laravel creates the product-level `WorkflowInstance`.
 2. Laravel commits any initial resources/tasks to its database.
-3. Laravel starts the durable workflow using the product workflow ID as an idempotent start key.
+3. Laravel starts the durable workflow using the workflow ID as an idempotent start key.
 4. The durable worker invokes one or more bounded Pi activations.
 5. Each activation loads a projection from Laravel.
 6. Pi tools invoke Laravel command endpoints through `ActionExecutor`.
@@ -338,9 +363,69 @@ Durable coordinator (Restate)
 └── continue, wait, or finish
 ```
 
-## 3. Interactive agents (chat agents)
+## 2. Interactive agents (chat agents)
 
-We can reuse the same underlying harness and runtime:
+**Summary:** While the autonomous and long running workflows use Restateb for durable execution, the chat agents do not need durable execution and simply use the cooperative update. 
+
+Restate requires proxying through a Restate server before reaching the agent runtime for autonomous workflows, but due to 1) the need to stream SSE to the client, 2) not needing durable execution (see rationale below), the client can connect to the agent runtime directly via JWT from the backend server. 
+
+This does not impact the Node agent runtime at all. The Node service can use 2 independent HTTP surfaces with different auth models for queries from both the backend for autonomous workflows and the client for chat agents, and both models will work without a visible difference to the client.
+
+Autonomous workflows:
+```
+
+Frontend → Laravel → Restate ingress → Node Restate handler
+                                      → Laravel cooperative updates
+```
+
+Chat agents:
+```
+
+Frontend → Laravel
+         ← short-lived signed turn JWT
+
+Frontend → Node interactive endpoint
+         ← SSE response stream
+
+Node → Laravel cooperative updates/business actions
+
+```
+
+Restate only controls the handlers explicitly registered behind its ingress, and does not intercept every endpoint exposed by the Node runtime, so an ordinary endpoint can bypass Restate entirely and work non-intrusively to achieve this proposed model.
+
+Example route separation:
+
+```text
+Internal:
+POST /restate/*                         Restate → Node only
+
+Public through reverse proxy:
+POST /agent/chat/turns/{turnId}/stream  Browser → Node with JWT
+```
+
+Separation of concerns on the Node server:
+
+| Concern | Autonomous workflow | Interactive chat |
+|---|---|---|
+| Invocation | Restate | Direct HTTP |
+| Authentication | Internal Restate endpoint security | Laravel-issued short-lived JWT |
+| Streaming | Workflow progress/status | Direct SSE |
+| Durability | Restate workflow and bounded activations | Completed-turn persistence |
+| Cancellation | Restate cancellation plus Laravel state | HTTP abort plus Laravel state |
+| Agent lifecycle | Disposable bounded activation | Request-scoped interactive turn |
+
+This model works fine if we:
+ 
+- Do not share one mutable `AgentHarness` instance between concurrent requests.
+- Restrict the Restate endpoint to Restate/internal traffic.
+- Validate JWT signature, expiry, audience, turn ID, conversation ID, tenant/user, and permitted scope at the interactive endpoint with proper auth (see `07-[WIP]-backend-agentcore-auth-correspondence/`).
+- Keep all business actions and data flows going through Laravel for both surfaces.
+- Configure proxy timeouts and buffering correctly for SSE (networking config specification).
+- If sending a bearer JWT in an `Authorization` header, use streaming `fetch()` with SSE framing; native `EventSource` does not support arbitrary authorization headers.
+
+### Reusing the same agent harness for chat agents 
+
+Because chat agents require only basic ReAct for basically 95% of all use cases where chat agents are involved, we can reuse the same underlying harness and runtime.
 
 ```text
                               AgentActivationPort
@@ -353,7 +438,7 @@ request-scoped or durable                Restate workflow
                      └──────────── Pi adapter ────────┘
 ```
 
-Both surfaces can share:
+Both surfaces can share the following without the need for a separate new harness:
 
 - Pi context construction.
 - Model registry and selection.
@@ -398,7 +483,7 @@ But not the same lifecycle management, same API surface, and resources/scopes/ac
 ```
 
 
-The Laravel conversation record gives you durable recovery between user turns. If Node dies mid-response:
+The Laravel conversation record gives durable recovery between user turns. If Node dies mid-response:
 
 - The active turn is marked interrupted or remains incomplete.
 - Completed business actions remain committed.
@@ -476,23 +561,25 @@ For the initial system, we should keep the ticket short-lived (30–120 seconds)
 
 The choice for gating the DB to be Laravel-only has the following advantages:
 
-- One authoritative implementation of business rules.
+- One centralized implementation of business rules.
 - No duplicated ORM models or schema assumptions.
 - Laravel retains tenant and authorization enforcement.
 - Agent actions use the same validations as ordinary product actions.
 - Database migrations remain owned by one application.
 - Node can be replaced without untangling database writes.
 
-The tradeoffs become:
+We acknowledge that it comes with the following tradeoffs and address them accordingly:
 
-- Every state-changing tool becomes a network call.
-- Laravel availability becomes part of agent availability.
-- Internal API versioning matters.
-- Poorly designed endpoints can create excessive round trips.
+- Every state-changing tool becomes a network call - this will be a matter of tool design and separation of concerns for tools responsibilities, and how we delegate them (see below).
+- Laravel availability becomes part of agent availability - we should not run into any issues here.
+- Internal API versioning matters - not a problem for us for the time being.
+- Poorly designed endpoints can create excessive round trips - the only time round trips would really happen is during 1) the cooperative updating mechanism between the agent runtime and the Laravel backend (which is intended to allow incremental checkpointing), 2) we place tool calls with sensitive and vital information gated behind the Laravel backend. 2) has greater potential to be an issue, but even then, there will be no significant round trips because a) long running tool calls will be placed on the agent runtime, b) tool calls on the Laravel backend will mainly involve all tool calls that need to query the DB; the purpose of placing these tool calls on the Laravel backend is primarily for security and separation of concerns, so the tradeoff of a modest network latency from a short duration tool call is neglible and worth it especially for agent workflow latency demands (which is low).
 
 The network overhead is unlikely to matter relative to LLM latency, and the consistency tradeoff is worth it.
 
-## 5. Cooperative Cancellation (conversely, update)
+## 5. Cooperative Update Mechanism 
+
+The cooperative update mechanism is intended to update and sync application state between the ephemeral but durable agent runtime (the "dumb" actor) and our central business backend that authorized and orchestrated/kicked off a workflow or an interactive agent session. We also use this same underlying mechanism for lightweight telemetry; see `03-agent-telemetry/`.
 
 Proposed flow:
 
@@ -512,7 +599,6 @@ Pi propagates signal to active tool
 Laravel rejects new actions for cancelled workflow
 ```
 
-From Laravel: 
 
 1. Laravel records `cancellation_requested`.
 2. Laravel signals/cancels the durable workflow.
@@ -531,7 +617,7 @@ The runner should check cancellation at either:
 - After each activation.
 - Before advancing to the next workflow phase.
 
-Restate provides the durable delivery of the cancellation intent and Laravel provides authoritative business enforcement. 
+Restate provides the durable delivery of the cancellation intent and Laravel provides authoritative business enforcement.
 
 ### Considerations for scalability & Update Volume 
 
@@ -540,7 +626,4 @@ and around 1 API call per minute for the interactive agent that implement the co
 
 **10–50 short internal API calls per autonomous workflow is not a Laravel scaling problem.** At agent speeds, that is a modest request rate. The important questions are payload size, transaction contention, idempotency, 
 and whether you are persisting at meaningful boundaries rather than per token. Which we take into consideration and only provide metadata to keep the backend in sync with both the interactive agent and the autonomous agent 
-running on the Node runtime. [reference](reference-responses/restate-interactive-considerations-and-cooperative-mechanisms.md)
-
-
-
+running on the Node runtime. [reference](./references/restate-interactive-considerations-and-cooperative-mechanisms.md)
