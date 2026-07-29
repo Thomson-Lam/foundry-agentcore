@@ -40,7 +40,7 @@ This catalog does **not** define:
 |---|---|---|
 | Product API | Customer/admin frontend → Laravel | Authentication, tenancy, customer/section state, widgets, uploads, review, exports, and all business rules. |
 | Interactive stream | Browser → Node | One request-scoped agent turn streamed as SSE using a short-lived Laravel-issued ticket. |
-| Internal agent API | Node → Laravel | Load authorized projections, execute business commands, register checkpoints, inspect cancellation/budgets, and ingest telemetry. Node never accesses SQL directly. |
+| Internal agent API | Node → Laravel | Load authorized projections, execute business commands, register checkpoints, and inspect cancellation/budgets. Node never accesses SQL directly. Runtime observability is exported directly from Node to Langfuse. |
 | Durable workflow ingress | Laravel → Restate → Node | Start and resume autonomous workflows made from bounded agent activations. This is not a browser API. |
 | Provider webhook API | Voice/file provider → Laravel or a dedicated adapter | Verify signatures, deduplicate events, and translate provider events into Laravel-owned domain state. |
 | Blob/object storage | Node and/or Laravel through an agreed storage adapter | Full agent session documents and large artifacts. SQL stores authoritative metadata and object locators. |
@@ -84,12 +84,13 @@ These rules should shape the eventual schemas even though their exact implementa
 13. Widget child conversations are separate from the section conversation. Only the confirmed result enters shared section/customer context.
 14. Autonomous actions use an idempotency key and an action ledger so Restate retries cannot duplicate business effects.
 15. Cancellation is authoritative in Laravel. Node checks it before agents, provider calls, and effects; Laravel rejects new effects after cancellation.
-16. Runtime telemetry contains bounded metadata only. Prompts, message content, provider payloads, raw tool arguments, and token deltas stay out of telemetry SQL.
-17. Provider events are signature-verified, deduplicated, and applied through monotonic state transitions. A distinct late event cannot reopen a terminal/cancelled voice session.
-18. Upload acceptance/confirmation is distinct from later agentic extraction. Expensive classification or claim extraction is an outbox-backed Restate workflow, not a long request or an unobserved Laravel LLM job.
-19. Reference FDDs are deduplicated before a new search/download and retain source provenance and retrieval dates.
-20. Template publication never silently changes existing customer sections.
-21. Attorney interaction remains outside the product for the initial version; the existing attorney portal is not a launch dependency.
+16. Runtime observability is exported directly from Node to Langfuse and contains bounded metadata only. Prompts, message content, provider payloads, raw tool arguments, and token deltas remain in the complete session artifact rather than Langfuse or application SQL.
+17. Every concrete interactive or autonomous agent activation attempt has one immutable Langfuse trace ID. Laravel stores that external correlation on the authoritative `agent_activation`; replacement/retry attempts receive new activation and trace IDs.
+18. Provider events are signature-verified, deduplicated, and applied through monotonic state transitions. A distinct late event cannot reopen a terminal/cancelled voice session.
+19. Upload acceptance/confirmation is distinct from later agentic extraction. Expensive classification or claim extraction is an outbox-backed Restate workflow, not a long request or an unobserved Laravel LLM job.
+20. Reference FDDs are deduplicated before a new search/download and retain source provenance and retrieval dates.
+21. Template publication never silently changes existing customer sections.
+22. Attorney interaction remains outside the product for the initial version; the existing attorney portal is not a launch dependency.
 
 ## 4. Endpoint capability catalog
 
@@ -319,35 +320,24 @@ Preparation, long document analysis, and other expensive chat-requested tasks al
 | `GET /api/v1/admin/approval-requests` | Lists pending human decisions/escalations across workflows. |
 | `POST /api/v1/admin/approval-requests/{approval}/resolve` | Approves/rejects with a decision payload, actor, reason, and optimistic version; signals a waiting workflow. |
 
-### 4.13 Admin runtime telemetry and usage
-
-| Method and illustrative path | What it does |
-|---|---|
-| `GET /api/v1/admin/agent-runs` | Filters interactive/autonomous runs by customer, conversation/workflow, profile, status, model, date, failure, and cost. |
-| `GET /api/v1/admin/agent-runs/{run}` | Returns aggregate timing, turns, calls, tools, token/cost totals, stop reason, checkpoint, and correlation IDs. |
-| `GET /api/v1/admin/agent-runs/{run}/events` | Returns ordered, metadata-only runtime events to reconstruct the execution trace. |
-| `GET /api/v1/admin/agent-runs/{run}/session` | Resolves the full session artifact only for authorized staff who explicitly open it. |
-| `GET /api/v1/admin/customers/{customer}/usage` | Aggregates model/tool/voice usage and cost from runtime records for internal operations. It is not a billing ledger. |
-
-### 4.14 Internal Node → Laravel contract
+### 4.13 Internal Node → Laravel contract
 
 Every route in this section requires service identity, strict audience/scope checks, tenant correlation, request signing or equivalent transport security, rate limits, and idempotency where applicable.
 
 | Method and illustrative path | What it does |
 |---|---|
 | `GET /internal/v1/interactive-turns/{turn}/projection` | Returns the authorized pending input, conversation/section/widget scope, relevant confirmed shared knowledge, tool permissions, budgets, cancellation state, prompt/policy versions, and session checkpoint locator. |
-| `POST /internal/v1/interactive-turns/{turn}/started` | Mandatory connection-time claim: rechecks current turn/ticket version, cancellation, user membership, and conversation access, then prevents two Node workers/connections from executing it concurrently. A locally valid JWT alone cannot claim a stale/revoked turn. |
-| `POST /internal/v1/interactive-turns/{turn}/checkpoint` | Registers the completed turn/session artifact version, completion status, assistant outcome, and progress consequences at a safe semantic boundary using expected-version/CAS semantics. |
-| `POST /internal/v1/interactive-turns/{turn}/interrupted` | Marks the attempt interrupted/failed/aborted without committing partial assistant content. |
+| `POST /internal/v1/interactive-turns/{turn}/started` | Mandatory connection-time claim: rechecks current turn/ticket version, cancellation, user membership, and conversation access, then atomically creates or idempotently returns the interactive `agent_activation`. The payload must include the Node-generated `attempt_id` and Langfuse trace correlation. A repeated attempt must carry the same trace ID; a mismatch is rejected. The response returns the canonical `activation_id`. |
+| `POST /internal/v1/interactive-turns/{turn}/checkpoint` | Registers the completed turn/session artifact version, completion status, assistant outcome, and progress consequences at a safe semantic boundary using expected-version/CAS semantics. It identifies the activation and asserts the same immutable Langfuse trace ID. |
+| `POST /internal/v1/interactive-turns/{turn}/interrupted` | Marks the identified activation attempt interrupted/failed/aborted without committing partial assistant content and asserts the same immutable Langfuse trace ID. |
 | `GET /internal/v1/workflows/{workflow}/projection` | Returns current tasks, resources, evidence, claims, contradictions, prior failed attempts, approvals, policies, budgets, and cancellation state for a bounded activation. |
-| `POST /internal/v1/workflows/{workflow}/activations` | Registers/claims a bounded activation attempt with profile, limits, versions, and Restate correlation. |
-| `POST /internal/v1/activations/{activation}/outcome` | Commits the activation outcome/checkpoint summary and allows Laravel’s projection to determine continue, wait, fail, or complete. |
+| `POST /internal/v1/workflows/{workflow}/activations` | Registers or idempotently claims a bounded activation attempt with the Node-generated `attempt_id`, mandatory Langfuse trace correlation, profile, limits, versions, and Restate correlation. A repeated attempt must carry the same trace ID; a mismatch is rejected. The response returns the canonical `activation_id`. |
+| `POST /internal/v1/activations/{activation}/outcome` | Commits the activation outcome/checkpoint summary and allows Laravel’s projection to determine continue, wait, fail, or complete. It asserts the activation’s immutable Langfuse trace ID. |
 | `GET /internal/v1/executions/{execution}/control` | Lightweight authoritative check for cancellation, remaining budgets, permitted actions, and projection version before provider/effect boundaries. |
 | `POST /internal/v1/agent-actions` | The `ActionExecutor` boundary. Validates a typed business command and policy, claims its idempotency key, journals started/completed/failed, performs the transaction, and returns the canonical result. |
 | `GET /internal/v1/agent-actions/{action}` | Reconciles an ambiguous network retry so Node can learn whether a side effect already completed. |
 | `GET /internal/v1/widgets/{widget}/submission` | Returns an authoritative confirmed widget result for the new continuation turn; never trusts values replayed only by the browser. |
 | `PUT /internal/v1/agent-sessions/{session}/checkpoint` | Registers or writes the versioned session object locator, checksum, format, byte size, and last complete turn with monotonic expected-version/CAS protection so a delayed retry cannot roll back the pointer. The storage owner remains a separate decision. |
-| `POST /internal/v1/telemetry/events` | Accepts one or a small batch of unified runtime events. Deduplicates by `event_id` and/or `(run_id, sequence)` and never accepts message/provider/tool content fields. |
 | `POST /internal/v1/voice-sessions/{session}/events` | Allows a Node-owned voice coordinator to commit normalized, versioned voice lifecycle/transcript-delivery outcomes through Laravel instead of touching SQL. Terminal-state and outbox rules match the public provider webhook. Needed only for that voice architecture. |
 | `POST /internal/v1/tickets/{turn}/introspect` | Optional additional ticket inspection. It does not replace the mandatory turn claim or authoritative cancellation/budget checks at provider/effect boundaries. |
 
@@ -366,7 +356,23 @@ The typed command families accepted by `POST /internal/v1/agent-actions` must ev
 
 It is not a general “run arbitrary controller/service” endpoint.
 
-### 4.15 Node and infrastructure endpoints
+#### Agent activation and Langfuse correspondence
+
+Node generates a unique activation-attempt ID and valid W3C trace ID before registering either an interactive or autonomous activation. The registration/claim transaction stores both on `agent_activations`; Node then uses that exact trace ID for the root Langfuse `agent` observation. Langfuse creates the trace when the first observation is ingested, so no separate Langfuse registration request is required.
+
+The correspondence obeys these rules:
+
+- one concrete activation attempt maps to one Langfuse trace;
+- `attempt_id` and trace correlation are immutable and idempotent after registration;
+- a replacement or retry that actually invokes Pi receives a new activation attempt and trace ID;
+- lifecycle updates identify the canonical `activation_id` and assert its expected trace ID, while generic projection, control, action, and session APIs use `activation_id` rather than treating a trace ID as authorization;
+- Laravel may hold a trace ID before asynchronous Langfuse ingestion makes the trace queryable, and a failed export may leave a correlation without a trace;
+- the Langfuse project/configuration discriminator is part of the correlation when more than one project can receive traces; and
+- W3C `traceparent` propagation may additionally correlate individual Node → Laravel HTTP requests, but it does not replace the persisted activation-to-trace mapping.
+
+This is an external correlation key, not a relational foreign key into Langfuse. Future Laravel admin queries join workflow/task/turn records to `agent_activations` in application SQL, then use the stored project and trace ID to deep-link to or query Langfuse.
+
+### 4.14 Node and infrastructure endpoints
 
 | Method and illustrative path | What it does |
 |---|---|
@@ -391,13 +397,17 @@ Outbox dispatcher
 
 Restate → Node bounded activations
   GET  /internal/workflows/{id}/projection
+  → Node generates attempt_id + Langfuse trace_id
+  POST /internal/workflows/{id}/activations
+    → Laravel creates/claims agent_activation and returns activation_id
+  → Node uses the same trace_id for the root Langfuse observation
   POST /internal/agent-actions
     → capture website/public resources
     → classify industry
     → reuse suitable reference FDDs; search only for the shortfall to five
     → record evidence/claims
     → generate customer section/question snapshots
-  POST /internal/telemetry/events
+  → Pi runtime observability is exported directly to Langfuse
   POST /internal/activations/{id}/outcome
 
 Admin
@@ -431,10 +441,13 @@ Browser
 
 Node
   GET  /internal/interactive-turns/{turn}/projection
-  POST /internal/interactive-turns/{turn}/started
+  → generates attempt_id + Langfuse trace_id
+  POST /internal/interactive-turns/{turn}/started with attempt_id + trace correlation
+    → Laravel atomically claims the turn, creates/claims agent_activation, and returns activation_id
+  → Node uses the same trace_id for the root Langfuse observation
   → Pi streams text SSE to browser
   → Pi tools use POST /internal/agent-actions
-  POST /internal/telemetry/events at bounded lifecycle events
+  → Pi runtime observability is exported directly to Langfuse
   PUT  /internal/agent-sessions/{session}/checkpoint
   POST /internal/interactive-turns/{turn}/checkpoint
 
@@ -646,7 +659,7 @@ Maintain a route-by-route compatibility/decommission ledger during implementatio
 - No canonical widget lifecycle.
 - No evidence/claim/action/approval/workflow ledgers.
 - No Restate integration, workflow outbox, or cooperative cancellation.
-- No custom agent runtime telemetry tables/endpoints.
+- No Langfuse integration or runtime-observability correlation on agent activations.
 - No human customer-team messaging/follow-up workflow.
 - No customer invitation/welcome/walkthrough API.
 - No provider-neutral browser voice flow.
@@ -725,8 +738,8 @@ Normal agent messages and tool results remain in the complete session object. Do
 
 - A preparation run is a customer/admin projection of one underlying `workflow_instance`, not a second execution aggregate/table.
 - A `conversation_turn` is authoritative product state and may have multiple replacement/activation attempts.
-- An `agent_activation` is one control/execution attempt for a workflow task or interactive turn.
-- An `agent_run` is the metadata-only telemetry view for an activation/attempt; it never advances product state.
+- An `agent_activation` is one control/execution attempt for a workflow task or interactive turn. Workflow/task/turn summaries join to this application record by its Laravel ID; Langfuse correspondence uses its immutable provider/project/trace tuple.
+- A conversation turn or workflow task may have multiple activation rows when execution is replaced or retried, and each row has a distinct Langfuse trace ID.
 - Session/checkpoint pointers advance monotonically with expected-version/CAS checks.
 
 ### 7.6 Durable workflows and action safety
@@ -735,23 +748,14 @@ Normal agent messages and tool results remain in the complete session object. Do
 |---|---|
 | `workflow_instances` | Customer/engagement, kind, status/phase, Restate invocation key, projection version, budget policy/counters, cancellation request/actor/time, waiting reason, started/completed/failed timestamps, failure class. |
 | `workflow_tasks` | Workflow, task type/profile, parent/dependencies, priority, status, required inputs/outputs references, attempt count, block/escalation reason, lease/version, timestamps. |
-| `agent_activations` | Workflow/task or interactive turn, attempt ID, profile, Restate correlation, model/prompt/policy versions, max turns/tools/time/cost, status, checkpoint/session reference, started/ended times, failure class. |
+| `agent_activations` | Canonical activation ID; `workflow_id`/`workflow_task_id` for an autonomous owner or `conversation_turn_id` for an interactive owner; immutable client-generated attempt ID; profile; Restate correlation when autonomous; model/prompt/policy versions; max turns/tools/time/cost; status; checkpoint/session reference; observability provider; Langfuse project/configuration discriminator; W3C-format Langfuse trace ID; optional Langfuse session ID; started/ended times; failure class. Enforce uniqueness of the attempt ID in its execution scope and of `(observability provider, project, trace ID)`; index the owner foreign keys and trace-correlation tuple for admin lookup; an idempotent repeated registration must match the stored trace correlation. |
 | `action_ledger` | Workflow/activation/turn, action type, idempotency key, scope/subject, requested redacted metadata, status (`claimed`, `started`, `completed`, `failed`, `reconciliation_required`), canonical result reference, error class, timestamps. Unique idempotency within the proper business scope. |
 | `approval_requests` | Workflow/task/customer, approval type, subject/proposed action, status, requester, assigned reviewer, decision/reason, created/due/resolved times, signal/outbox state. |
 | `workflow_outbox` | Aggregate/type/id, event/command type, idempotency key, recipient/channel or payload reference, available/claimed/published timestamps, delivery attempt/error state. Used for workflow starts/signals and reliable invitation, review-message, assignment, follow-up, export, and delivery notifications after DB commit. Rename to a generic outbox if its scope is no longer workflow-specific. |
 
 Restate’s journal remains in Restate and is not duplicated into these tables.
 
-### 7.7 Runtime telemetry
-
-| Candidate table | Key attributes and purpose |
-|---|---|
-| `agent_runs` | Run/activation/attempt IDs, customer, interactive/autonomous surface, conversation/workflow references, profile, requested model, status/stop reason, start/end/checkpoint times, aggregate turn/LLM/tool/error counts, token categories and cost totals, runtime/prompt/policy versions. |
-| `agent_runtime_events` | `event_id`, run/activation/attempt, turn number, sequence, event name/category, occurred time, LLM/tool correlation ID, bounded allowlisted metadata, duration/status/error class. Unique `event_id` and/or `(run_id, sequence)`. Append-only. |
-
-The exact design may materialize LLM/tool-call projections later, but the MVP should preserve the ADR goal: one run plus an ordered bounded trace, not a table for every Pi event and never raw content.
-
-### 7.8 Human review, exports, and integration receipts
+### 7.7 Human review, exports, and integration receipts
 
 | Candidate table | Key attributes and purpose |
 |---|---|
@@ -788,7 +792,7 @@ The exact design may materialize LLM/tool-call projections later, but the MVP sh
 4. Generic canonical widget lifecycle, then structured-form and document widgets.
 5. Resource/evidence/claim/action ledgers and internal projection/action endpoints.
 6. Workflow/outbox/activation/approval records and Restate kickoff/cancellation.
-7. Runtime run/event telemetry.
+7. Langfuse trace correlation on activation records.
 8. Admin progress/history/knowledge views.
 9. Review messaging, follow-ups, and immutable exports.
 10. Provider-neutral voice records; implement provider-specific routes only after the voice decision.

@@ -25,43 +25,54 @@ rationale detailing designing and building the agent runtime taking into account
 ## Architecture Proposal
 
 
-```text
-                        ┌──────────────────────────┐     ┌──────────────────────────┐
-                        │ Existing SQL database    │     │ Session (blob) storage   │
-                        │ domain source of truth   │     │ full agent sessions      │
-                        └────────────▲─────────────┘     └────────────▲─────────────┘
-                                     │ Laravel-only DB access         │ session read/write
-                                     └──────────────────┬─────────────┘
-                                                        │
-┌──────────┐     ┌──────────────────────────────────────┴────┐◀──────────────────────────┐
-│ Frontend │────▶│ Laravel backend                           │                           │
-└────┬─────┘     │                                           │                           │ cooperative update 
-     │           │ • user/tenant authorization               │                           │
-     │           │ • business rules                          │                           │
-     │           │ • workflow and conversation records       │                           │
-     │           │ • evidence/claim/action ledger APIs       │                           │
-     │           └──────────────────────┬────────────────────┘                           │
-     │                                  │ invokes via Restate HTTP ingress               │
-     │                                  ▼                                                │
-     │           ┌───────────────────────────────────────────┐                           │
-     │           │ Restate Server (& durable storage)        │                           │
-     │           │                                           │                           │
-     │           │ • retries and timers                      │                           │
-     │           │ • workflow lifecycle                      │                           │
-     │           │ • cancellation/signals                    │                           │
-     │           │ • durable execution journal               │                           │
-     │           │ • activation scheduling                   │                           │
-     │           └──────────────────────┬────────────────────┘                           │
-     │                                  │ proxies to agent runtime                       │
-     │                                  ▼                                                │
-     │                 ┌───────────────────────────────────────────┐                     │
-     └─── SSE (JWT) ──▶│ Node agent (micro)service                 │─────────────────────┘
-                       │                                           │
-                       │ • PiAgentCoreAdapter                      │
-                       │ • AgentActivationPort                     │
-                       │ • autonomous durable worker handlers      │
-                       │ • ActionExecutor PHP client               │
-                       └───────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    Browser["Admin/customer browser"]
+
+    subgraph Product["Foundry product application"]
+        Frontend["Next frontend<br/>admin dashboard and customer UI"]
+        Laravel["Laravel backend<br/>authorization, business rules,<br/>workflow/conversation projections,<br/>evidence/claim/action ledgers"]
+        AppDB[("Application SQL<br/>domain source of truth<br/>and Langfuse trace correlation")]
+        SessionBlob[("Session blob storage<br/>complete agent sessions")]
+    end
+
+    subgraph Execution["Agent execution"]
+        Restate["Restate Server<br/>durable journal, retries, timers,<br/>signals and activation scheduling"]
+        Node["Node agent service<br/>PiAgentCoreAdapter, AgentActivationPort,<br/>Restate handlers and ActionExecutor client"]
+    end
+
+    subgraph Langfuse["Self-hosted Langfuse deployment"]
+        LFWeb["Langfuse Web<br/>UI, ingestion/API and standalone auth/RBAC<br/>only Langfuse component exposed to admins"]
+        LFWorker["Langfuse Worker<br/>asynchronous event processing"]
+        LFPostgres[("Langfuse Postgres<br/>transactional/auth data")]
+        LFClickHouse[("Langfuse ClickHouse<br/>traces, observations and scores")]
+        LFRedis[("Langfuse Redis/Valkey<br/>cache and work queues")]
+        LFBlob[("Langfuse S3/blob storage<br/>raw events and exports")]
+    end
+
+    Browser --> Frontend
+    Frontend -->|"product API"| Laravel
+    Browser -->|"interactive turn SSE with Laravel-issued JWT"| Node
+
+    Laravel -->|"Laravel-only application DB access"| AppDB
+    Node -->|"cooperative state updates and business actions"| Laravel
+    Node -->|"session checkpoint read/write"| SessionBlob
+
+    Laravel -->|"start, signal or cancel autonomous workflow"| Restate
+    Restate -->|"invoke bounded autonomous activation"| Node
+
+    Node -->|"Langfuse SDK ingestion over private service network"| LFWeb
+    Frontend -.->|"admin dashboard renders a trace deep-link"| LFWeb
+    Browser -.->|"admin-only HTTPS via Langfuse subdomain;<br/>open in new tab with separate Langfuse login"| LFWeb
+
+    LFWeb --> LFPostgres
+    LFWeb --> LFClickHouse
+    LFWeb --> LFRedis
+    LFWeb --> LFBlob
+    LFRedis -->|"queued events"| LFWorker
+    LFWorker --> LFPostgres
+    LFWorker --> LFClickHouse
+    LFWorker --> LFBlob
 ```
 
 The resulting ownership boundary between all application servers is:
