@@ -141,8 +141,6 @@ Node agent runtime
   - **constraints**: Use an idempotent event ID or unique `(run_id, sequence)` because cooperative updates may be retried.
 - We can store the complete (and large) serialized session as one opaque document, ie. `sessions/{session_id}.json`, which contains the full ordered conversation/session history in the format required to restore or display it, with SQL only storing the locator/key for the file.
 
-NOTE: Pi coding agent natively uses `.jsonl` with built in `/tree`; we can consider re-using that framework for controlled section management needed for the chat agents.
-
 ## Restate Durable Execution Specifications for autonomous workflows
 
 ### What is durable execution and why do we need it for our autonomous workflow?

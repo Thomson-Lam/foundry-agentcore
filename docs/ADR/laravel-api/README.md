@@ -20,7 +20,6 @@ Primary decisions come from:
 - `../agentcore/02-agentcore-durable-architecture/README.md`
 - `../agentcore/03-agent-telemetry/README.md`
 - `../agentcore/04-interactive-agents/README.md`
-- `../agentcore/04-interactive-agents/references/07-widget-loop-patch.md`
 
 The existing backend assessment comes from the Laravel snapshot at `../../planning-source-repos/foundry/`. This repository itself contains planning documents, not a Node/Restate/AgentCore implementation.
 
@@ -32,26 +31,27 @@ This catalog does **not** define:
 - evaluation infrastructure from the still-empty ADR `06`;
 - the final service-auth/JWT design from the still-empty ADR `07`;
 - a billing/subscription API, which is not required by the current product specification; or
-- a final voice provider contract, because ADR `04` explicitly defers that choice.
+- exact Vapi payloads, SDK configuration, and provider callback contracts, which require a later implementation-design pass.
 
 ## 1. Architectural boundaries carried into the API
 
 | Surface | Caller → owner | Responsibility |
 |---|---|---|
-| Product API | Customer/admin frontend → Laravel | Authentication, tenancy, customer/section state, widgets, uploads, review, exports, and all business rules. |
+| Product API | Customer/admin frontend → Laravel | Authentication, tenancy, customer/section state, type-specific business submissions, uploads, voice sessions, review, exports, and all business rules. |
 | Interactive stream | Browser → Node | One request-scoped agent turn streamed as SSE using a short-lived Laravel-issued ticket. |
 | Internal agent API | Node → Laravel | Load authorized projections, execute business commands, register checkpoints, and inspect cancellation/budgets. Node never accesses SQL directly. Runtime observability is exported directly from Node to Langfuse. |
 | Durable workflow ingress | Laravel → Restate → Node | Start and resume autonomous workflows made from bounded agent activations. This is not a browser API. |
-| Provider webhook API | Voice/file provider → Laravel or a dedicated adapter | Verify signatures, deduplicate events, and translate provider events into Laravel-owned domain state. |
+| Vapi callback API | Vapi → standalone voice harness | Verify Vapi requests, normalize tool/lifecycle events, and forward only scoped events or business commands to Laravel. Vapi does not call a public Laravel webhook. |
 | Blob/object storage | Node and/or Laravel through an agreed storage adapter | Full agent session documents and large artifacts. SQL stores authoritative metadata and object locators. |
 
 Important consequences:
 
 - Laravel is the source of truth for tenant access, resources, evidence, claims, sections, actions, approvals, and workflow status.
 - Restate owns the autonomous execution cursor, retries, timers, suspension, and cancellation delivery—not product truth.
-- Node owns transient agent execution, but a process restart must be recoverable from Laravel state plus the last completed session checkpoint.
+- Node owns transient agent execution, but a process restart must be recoverable from Laravel conversation/turn metadata plus the last completed session checkpoint.
 - Interactive chat uses SSE, not Restate, for the normal request path.
-- Agent chat content belongs in the complete session artifact; SQL should retain queryable conversation/turn/checkpoint metadata rather than token deltas.
+- Agent chat content, generated widget definitions, tool calls, and tool results belong in the complete session artifact. SQL should retain queryable conversation/turn/checkpoint metadata rather than token deltas or a mirrored widget lifecycle.
+- The frontend owns widget rendering and unconfirmed drafts. Laravel owns only type-specific submissions and the domain resources or records those submissions create or change.
 - Human review messages are product records and should remain queryable in SQL. They are not agent-session messages.
 
 ## 2. Naming and planning conventions
@@ -75,19 +75,19 @@ These rules should shape the eventual schemas even though their exact implementa
 4. Operations Manual sections use shared knowledge more proactively than FDD sections to avoid duplicate questions and infer follow-ups.
 5. Only one active main turn may mutate a conversation at a time. A turn is bound to its conversation, user, customer, purpose, and short expiry.
 6. A failed interactive stream does not commit a partial assistant response. Completed Laravel actions survive, and retry begins from the last complete turn.
-7. A widget-producing assistant response contains exactly one widget tool call and no unrelated tool calls.
-8. Laravel creates a canonical pending widget before Node exposes it to the browser. The conversation query exposes that SQL-owned pending widget even if Node fails before the session blob checkpoint.
-9. At most one widget/answer path may block a main conversation. Switching input methods atomically supersedes the prior path and closes its transport; it never creates two active answers for one requirement.
-10. Widget confirmation is an atomic, idempotent `pending → confirmed` transition. Confirmed values are immutable; a correction creates a successor widget/version.
-11. Exactly one continuation turn may atomically claim a confirmed widget (`resumed_by_turn_id` or equivalent). Two tabs with different request keys cannot resume it twice.
-12. A claimed widget is resumed as a new application/user message on that new turn. It is never appended as a second tool result for the old tool call.
-13. Widget child conversations are separate from the section conversation. Only the confirmed result enters shared section/customer context.
+7. A widget-producing assistant response contains exactly one presentation-only widget tool call and no unrelated tool calls.
+8. The harness persists the validated widget tool call and final tool result in the agent session blob before sending the widget payload to the frontend over Pi SSE or Vapi client messages.
+9. The frontend owns widget rendering and the unconfirmed draft. Laravel does not create or recover generated widgets and is not a fallback draft store.
+10. A widget submission goes to a type-specific Laravel business endpoint. Laravel authorizes, validates, and idempotently commits domain data or resources, then returns the authoritative result.
+11. Every widget-originated submission carries conversation ID, agent-session ID, tool-call ID, and an idempotency key as correlation metadata. These identifiers do not create or address a Laravel widget resource.
+12. The frontend forwards Laravel's authoritative response into a normal new Pi turn or the active Vapi context. No widget confirmation or continuation-claim transition exists in Laravel.
+13. Assistance while a widget is open remains in the section conversation. Unconfirmed draft values do not enter shared section/customer context; only Laravel's committed domain result does.
 14. Autonomous actions use an idempotency key and an action ledger so Restate retries cannot duplicate business effects.
 15. Cancellation is authoritative in Laravel. Node checks it before agents, provider calls, and effects; Laravel rejects new effects after cancellation.
 16. Runtime observability is exported directly from Node to Langfuse and contains bounded metadata only. Prompts, message content, provider payloads, raw tool arguments, and token deltas remain in the complete session artifact rather than Langfuse or application SQL.
 17. Every concrete interactive or autonomous agent activation attempt has one immutable Langfuse trace ID. Laravel stores that external correlation on the authoritative `agent_activation`; replacement/retry attempts receive new activation and trace IDs.
 18. Provider events are signature-verified, deduplicated, and applied through monotonic state transitions. A distinct late event cannot reopen a terminal/cancelled voice session.
-19. Upload acceptance/confirmation is distinct from later agentic extraction. Expensive classification or claim extraction is an outbox-backed Restate workflow, not a long request or an unobserved Laravel LLM job.
+19. Upload acceptance and the submitted domain response are distinct from later agentic extraction. Expensive classification or claim extraction is an outbox-backed Restate workflow, not a long request or an unobserved Laravel LLM job.
 20. Reference FDDs are deduplicated before a new search/download and retain source provenance and retrieval dates.
 21. Template publication never silently changes existing customer sections.
 22. Attorney interaction remains outside the product for the initial version; the existing attorney portal is not a launch dependency.
@@ -117,69 +117,62 @@ There is no public self-registration endpoint in the current product behavior. I
 |---|---|
 | `GET /api/v1/workspace` | Loads the customer’s primary workspace: company identity, active engagement, stage, overall progress, outstanding follow-ups, and permitted next actions. |
 | `GET /api/v1/engagements/{engagement}` | Loads one engagement’s stage, preparation/review status, assigned team contact, and aggregate progress. |
-| `GET /api/v1/engagements/{engagement}/sections` | Lists FDD and Operations Manual sections in display order with status, completion, waiting reason, last activity, and active-widget indicators. |
+| `GET /api/v1/engagements/{engagement}/sections` | Lists FDD and Operations Manual sections in display order with status, completion, waiting reason, last activity, and active conversation/turn indicators. |
 | `GET /api/v1/sections/{section}` | Loads section instructions, its snapshotted field/rule configuration, generated questions, status, and conversation reference. |
 | `POST /api/v1/sections/{section}/activity-ping` | Starts or refreshes a bounded activity period used for “current section,” last activity, and approximate time-spent reporting. It must not count an indefinitely open tab. |
-| `POST /api/v1/sections/{section}/complete` | Requests section completion. Laravel verifies required questions/widgets/claims and either completes it or returns the unmet requirements. This may also be invoked through an authorized agent action. |
+| `POST /api/v1/sections/{section}/complete` | Requests section completion. Laravel verifies required questions, domain responses, resources, and claims and either completes it or returns the unmet requirements. This may also be invoked through an authorized agent action. |
 | `POST /api/v1/engagements/{engagement}/submit-for-review` | Recommended explicit final customer confirmation after every required section passes. Laravel freezes the submission snapshot and advances to internal review. If product chooses automatic submission, this becomes an internal transition instead. |
 | `GET /api/v1/events/stream` | Optional authenticated Laravel event stream for section, upload, voice, follow-up, and review-state changes. The exact real-time transport remains open; polling the corresponding GET endpoints must remain possible. |
 
-### 4.3 Section and widget-child conversations
-
-The same conversation endpoints serve section chats and widget-local chats. Their authorization and tool policy differ by conversation type.
+### 4.3 Section conversations and turns
 
 | Method and illustrative path | What it does |
 |---|---|
-| `GET /api/v1/sections/{section}/conversation` | Returns or identifies the section’s single main conversation plus its authoritative SQL-owned pending/confirmed-unclaimed widget, if any. It must not create multiple independent main threads for the same section. |
-| `GET /api/v1/widgets/{widget}/conversation` | Returns or lazily creates the widget’s isolated child conversation with a widget-limited agent profile. |
-| `GET /api/v1/conversations/{conversation}/history` | Returns a normalized, paginated/renderable view of the durable session, including completed widgets. Laravel authorizes the request, resolves the blob/session locator, and overlays canonical widget state where a blob checkpoint lagged. |
-| `POST /api/v1/conversations/{conversation}/turns` | Creates a pending user turn, durably binds the input, rejects concurrent blocked turns, and returns a short-lived Node stream ticket plus `turn_id`. For a widget continuation, the same transaction uniquely claims the confirmed widget for this turn. |
+| `GET /api/v1/sections/{section}/conversation` | Returns or identifies the section's single conversation and current turn/session metadata. Generated widgets are reconstructed from durable agent-session history, not SQL records. |
+| `GET /api/v1/conversations/{conversation}/history` | Returns an authorized, normalized, paginated/renderable view of the durable session, including widget tool calls/results and later Laravel domain-result turns. Laravel authorizes the request and resolves the session locator without overlaying widget state from SQL. |
+| `POST /api/v1/conversations/{conversation}/turns` | Creates an idempotent pending turn, durably binds text or an authoritative Laravel domain-result envelope, rejects conflicting active turns, and returns a short-lived Node stream ticket plus `turn_id`. It does not claim a widget. |
 | `GET /api/v1/turns/{turn}` | Reconciles UI state after reload/disconnection: pending, streaming, completed, interrupted, failed, cancelled, and last durable checkpoint. |
 | `POST /api/v1/turns/{turn}/cancel` | Records cancellation for an active interactive turn. The browser also aborts the HTTP stream; Node and Laravel stop accepting new turn effects. |
 | `POST /api/v1/turns/{turn}/retry` | Creates an idempotent replacement attempt from the last complete checkpoint. It does not append or trust the prior partial stream. |
 
-### 4.4 Generic widget lifecycle
+### 4.4 Type-specific business submissions
+
+Laravel exposes no generic widget CRUD or lifecycle API. Each frontend component submits to the business endpoint for the data it collects. Requests include an idempotency key plus `conversation_id`, `agent_session_id`, and `tool_call_id` for audit correlation. Laravel validates and commits the domain operation, then returns the authoritative result that the frontend forwards into the next Pi turn or active Vapi context.
 
 | Method and illustrative path | What it does |
 |---|---|
-| `GET /api/v1/widgets/{widget}` | Loads the canonical public widget definition, type/version, status, validation metadata, proposed structured result when ready, confirmed result when authorized, continuation-claim state, and child-conversation reference. |
-| `POST /api/v1/widgets/{widget}/submit` | Authorizes and validates the type-specific result, atomically confirms the pending widget, and writes authoritative structured data/resources. Duplicate submission returns the same confirmation; it does not start or claim the continuation turn. |
-| `POST /api/v1/widgets/{widget}/cancel` | Cancels an optional pending widget or records an admin-approved replacement path. Required widgets cannot simply be bypassed. |
-| `POST /api/v1/widgets/{widget}/switch-input-method` | In one transaction, closes the prior voice transport, supersedes its widget/answer path, and creates or returns the single allowed text/form replacement for the same requirement. Prior transcript/proposals remain unconfirmed resources for audit but cannot become a second answer. |
+| `POST /api/v1/sections/{section}/responses` | Validates and commits structured section/question values and returns the authoritative response and claim projection. A voice-originated submission carries `voice_session_id` as additional correlation metadata. |
+| `POST /api/v1/sections/{section}/document-responses` | Validates accepted document resource IDs for the relevant section requirement and commits their domain association. |
 
-Widget creation is intentionally absent from the browser API. The agent’s widget tool calls Laravel through the internal action endpoint so the model cannot invent an unregistered widget type or bypass domain validation.
+A future widget type should submit to its actual aggregate or command rather than extend a generic widget controller.
 
-### 4.5 Document-upload widget and files
+### 4.5 Document uploads and resources
 
 The eventual API design may use multipart upload through Laravel or a presigned object-storage flow. These capabilities are required either way.
 
 | Method and illustrative path | What it does |
 |---|---|
-| `POST /api/v1/widgets/{widget}/documents` | Creates one or more widget-scoped upload records, validates allowed count/type/size, and either accepts the bytes or returns upload instructions. |
+| `POST /api/v1/sections/{section}/documents` | Creates section-scoped upload records, validates allowed count/type/size for the relevant requirement, and either accepts the bytes or returns upload instructions. The request carries conversation/session/tool-call correlation. |
 | `POST /api/v1/documents/{document}/upload-complete` | Finalizes a direct-to-object-storage upload after Laravel verifies object existence, checksum, size, and ownership, then queues deterministic security/format checks. Not needed as a separate call for simple multipart upload. |
 | `GET /api/v1/documents/{document}` | Returns distinct upload, security-check, text-extraction, and agentic-ingestion states plus safe metadata. |
 | `GET /api/v1/documents/{document}/download` | Authorizes and streams the file or returns a short-lived signed download URL. Never exposes a raw storage path. |
-| `DELETE /api/v1/documents/{document}` | Removes an unconfirmed upload when policy permits. A document already used as evidence is retired/versioned rather than silently destroyed. |
+| `DELETE /api/v1/documents/{document}` | Removes an unsubmitted upload when policy permits. A document already used as evidence is retired/versioned rather than silently destroyed. |
 
-The final generic widget submission references accepted uploads and performs the user’s explicit confirmation. It need not wait for expensive classification/claim extraction. Deterministic scanning/text extraction may use hardened Laravel workers; agentic analysis creates a linked workflow through the outbox and Restate.
+The frontend submits accepted document IDs through the relevant section/document business endpoint. Upload acceptance remains separate from expensive classification or claim extraction, which may use hardened Laravel workers or an outbox-backed Restate workflow.
 
-### 4.6 Voice-conversation widget (provider-neutral capability)
+### 4.6 Voice sessions and standalone Vapi delivery
 
-ADR `04` defers the provider decision. The product spec nevertheless requires browser microphone participation and ideally a phone path. These endpoints express product behavior without committing to Vapi, a custom WebSocket pipeline, or another vendor.
+The MVP uses a standalone Vapi voice harness rather than Vapi as a speech shell around Pi. Voice and Pi modes consume the same semantic section context and deliver the same frontend widget protocol while retaining separate runtime/session formats.
 
 | Method and illustrative path | What it does |
 |---|---|
-| `POST /api/v1/widgets/{widget}/voice-sessions` | Creates an authorized voice session linked to the widget, section, customer, and agent conversation purpose. Returns supported channels, not a provider-owned assistant definition. |
-| `GET /api/v1/widgets/{widget}/voice-sessions` | Recovers the current and prior authorized attempts after reload so the client never depends on retaining the create response’s session ID. |
-| `POST /api/v1/voice-sessions/{session}/browser-access` | Issues short-lived browser voice transport credentials/configuration. It must not expose permanent provider secrets. |
-| `POST /api/v1/voice-sessions/{session}/phone-access` | Reserves/routes a phone number or access code and returns caller instructions. This is conditional on the phone feature surviving the MVP scope decision. |
-| `GET /api/v1/voice-sessions/{session}` | Returns channel/transport state, transcript and extraction state, proposed structured values ready for user review, duration, terminal version, and safe failure information. |
-| `POST /api/v1/voice-sessions/{session}/cancel` | Applies a terminal cancellation and ends the transport. Later/out-of-order provider events may be retained as receipts but cannot reopen it. |
-| `POST /api/v1/webhooks/voice/{provider}` | Receives provider lifecycle/transcript events, verifies signature/timestamp, deduplicates provider event/call IDs, and applies versioned monotonic voice transitions. A completed transcript creates a resource and an outbox-backed extraction workflow. |
+| `POST /api/v1/sections/{section}/voice-sessions` | Creates an authorized voice session linked to the section, customer, conversation, agent-session context, purpose, and originating tool-call correlation when applicable. |
+| `GET /api/v1/sections/{section}/voice-sessions` | Recovers current and prior authorized voice attempts after reload. |
+| `POST /api/v1/voice-sessions/{session}/browser-access` | Issues safe Vapi Web SDK configuration or a restricted short-lived browser JWT. It must not expose permanent provider secrets. |
+| `GET /api/v1/voice-sessions/{session}` | Returns browser transport state, transcript and extraction state, machine-extracted proposed values for frontend review, duration, terminal version, and safe failure information. User-edited drafts remain frontend-only. |
+| `POST /api/v1/voice-sessions/{session}/cancel` | Applies a terminal cancellation and ends the browser transport. Later or out-of-order provider events may be retained as receipts but cannot reopen it. |
 
-When processing completes, the transcript and proposed structured values are presented through the same canonical widget. The user still calls `POST /widgets/{widget}/submit`; a provider callback never confirms customer data by itself. A dedicated voice adapter also commits through Laravel rather than writing SQL directly.
-
-If Vapi is selected only as a voice shell around Pi, Node will additionally need a provider-facing streaming LLM adapter such as `POST /agent/v1/voice/chat/completions`. That endpoint is **decision-gated**, not part of the committed catalog.
+Vapi widget tools execute on the standalone voice harness, which persists each tool call/result and returns a model-facing tool result to Vapi. Vapi separately emits a client `tool-calls-result` message to the Web SDK for frontend rendering. The frontend submits through the same type-specific Laravel endpoint used in Pi mode, with `voice_session_id` as correlation when applicable. Vapi lifecycle callbacks terminate at the standalone harness, which forwards normalized events through the internal Laravel contract; a callback never commits customer-approved domain values by itself.
 
 ### 4.7 Human review messaging and follow-ups
 
@@ -224,19 +217,18 @@ These are human-to-human records and remain separate from AI conversations. Mess
 
 | Method and illustrative path | What it does |
 |---|---|
-| `GET /api/v1/admin/customers/{customer}/progress` | Returns overall/per-section status, time spent, last activity, active/waiting section, required gaps, open widgets, tasks, and follow-ups. |
+| `GET /api/v1/admin/customers/{customer}/progress` | Returns overall/per-section status, time spent, last activity, active/waiting section, required gaps, active turns, tasks, and follow-ups. |
 | `GET /api/v1/admin/customers/{customer}/sections` | Lists the customer-owned snapshots, including both FDD and Operations Manual sections. |
 | `POST /api/v1/admin/customers/{customer}/sections` | Adds a customer-specific section without changing a template. |
 | `PATCH /api/v1/admin/sections/{section}` | Changes that customer’s title/content/config/rules/required state with version/audit controls. |
 | `POST /api/v1/admin/customers/{customer}/sections/reorder` | Atomically changes display order. |
 | `POST /api/v1/admin/customers/{customer}/apply-template-version` | Explicitly applies selected changes from a newer template version; never automatic. The operation records what was copied or kept. |
 | `POST /api/v1/admin/sections/{section}/reopen` | Reopens a completed section for clarification, with a reason and optional follow-up link. |
-| `GET /api/v1/admin/customers/{customer}/conversations` | Lists section/widget conversations, latest turn/checkpoint, active widget, and failure state. |
-| `GET /api/v1/admin/conversations/{conversation}/history` | Returns the authorized normalized transcript/session for operational review. |
-| `GET /api/v1/admin/customers/{customer}/widgets` | Lists pending, confirmed, superseded, and failed widgets and their submitted values/resources. |
+| `GET /api/v1/admin/customers/{customer}/conversations` | Lists section conversations, latest turn/checkpoint, latest widget tool output from the session artifact, voice activity, and failure state. |
+| `GET /api/v1/admin/conversations/{conversation}/history` | Returns the authorized normalized transcript/session, including persisted widget tool calls/results and subsequent domain-result messages, for operational review. |
 | `GET /api/v1/admin/customers/{customer}/documents` | Lists uploaded/researched/generated documents and processing state. |
 | `POST /api/v1/admin/documents/{document}/retry-processing` | Retries the failed deterministic stage or creates a replacement agentic workflow without duplicating the document/resource. |
-| `GET /api/v1/admin/customers/{customer}/voice-sessions` | Lists voice sessions, channels, transcripts, extraction state, and provider-safe metadata. |
+| `GET /api/v1/admin/customers/{customer}/voice-sessions` | Lists browser voice sessions, transcripts, extraction state, and provider-safe metadata. |
 | `POST /api/v1/admin/voice-sessions/{session}/retry-processing` | Under policy/audit, retries only an eligible failed normalization/extraction stage with active-run deduplication, attempt/budget limits, and an idempotency key. |
 | `GET /api/v1/admin/customers/{customer}/knowledge` | Returns current structured claims, evidence/provenance, contradictions, confidence/confirmation state, and section usage. |
 | `POST /api/v1/admin/claims/{claim}/correct` | Creates an audited replacement/version of a structured claim and marks downstream projections that need reconsideration. |
@@ -251,7 +243,7 @@ These are human-to-human records and remain separate from AI conversations. Mess
 | `POST /api/v1/admin/engagements/{engagement}/start-review` | Advances a valid submitted engagement into internal review and creates/opens the review thread. |
 | `POST /api/v1/admin/engagements/{engagement}/follow-ups` | Creates a structured clarification request linked to sections/questions/claims, optionally reopens work, and posts a human message to the customer. |
 | `POST /api/v1/admin/follow-ups/{followUp}/resolve` | Marks a satisfactorily answered follow-up resolved and records the reviewer. |
-| `POST /api/v1/admin/engagements/{engagement}/exports` | Creates an immutable, asynchronous attorney-export snapshot from conversations, confirmed widgets, resources, structured data, follow-up requests/responses/attachments, and unresolved caveats. |
+| `POST /api/v1/admin/engagements/{engagement}/exports` | Creates an immutable, asynchronous attorney-export snapshot from conversation-session widget output, authoritative domain responses/resources, structured data, follow-up requests/responses/attachments, and unresolved caveats. |
 | `GET /api/v1/admin/exports/{export}` | Returns export generation status, snapshot version, failure state, and artifact readiness. |
 | `GET /api/v1/admin/exports/{export}/download` | Authorizes download and records who exported the package. |
 | `POST /api/v1/admin/engagements/{engagement}/external-handoffs` | Records which exact export/artifact and follow-up round was sent externally, by whom, to which recipient/channel, and when; then moves the workflow to attorney review without creating an attorney account. |
@@ -326,7 +318,7 @@ Every route in this section requires service identity, strict audience/scope che
 
 | Method and illustrative path | What it does |
 |---|---|
-| `GET /internal/v1/interactive-turns/{turn}/projection` | Returns the authorized pending input, conversation/section/widget scope, relevant confirmed shared knowledge, tool permissions, budgets, cancellation state, prompt/policy versions, and session checkpoint locator. |
+| `GET /internal/v1/interactive-turns/{turn}/projection` | Returns the authorized pending input, conversation/section scope, relevant confirmed shared knowledge, tool permissions, budgets, cancellation state, prompt/policy versions, and session checkpoint locator. |
 | `POST /internal/v1/interactive-turns/{turn}/started` | Mandatory connection-time claim: rechecks current turn/ticket version, cancellation, user membership, and conversation access, then atomically creates or idempotently returns the interactive `agent_activation`. The payload must include the Node-generated `attempt_id` and Langfuse trace correlation. A repeated attempt must carry the same trace ID; a mismatch is rejected. The response returns the canonical `activation_id`. |
 | `POST /internal/v1/interactive-turns/{turn}/checkpoint` | Registers the completed turn/session artifact version, completion status, assistant outcome, and progress consequences at a safe semantic boundary using expected-version/CAS semantics. It identifies the activation and asserts the same immutable Langfuse trace ID. |
 | `POST /internal/v1/interactive-turns/{turn}/interrupted` | Marks the identified activation attempt interrupted/failed/aborted without committing partial assistant content and asserts the same immutable Langfuse trace ID. |
@@ -336,14 +328,12 @@ Every route in this section requires service identity, strict audience/scope che
 | `GET /internal/v1/executions/{execution}/control` | Lightweight authoritative check for cancellation, remaining budgets, permitted actions, and projection version before provider/effect boundaries. |
 | `POST /internal/v1/agent-actions` | The `ActionExecutor` boundary. Validates a typed business command and policy, claims its idempotency key, journals started/completed/failed, performs the transaction, and returns the canonical result. |
 | `GET /internal/v1/agent-actions/{action}` | Reconciles an ambiguous network retry so Node can learn whether a side effect already completed. |
-| `GET /internal/v1/widgets/{widget}/submission` | Returns an authoritative confirmed widget result for the new continuation turn; never trusts values replayed only by the browser. |
 | `PUT /internal/v1/agent-sessions/{session}/checkpoint` | Registers or writes the versioned session object locator, checksum, format, byte size, and last complete turn with monotonic expected-version/CAS protection so a delayed retry cannot roll back the pointer. The storage owner remains a separate decision. |
-| `POST /internal/v1/voice-sessions/{session}/events` | Allows a Node-owned voice coordinator to commit normalized, versioned voice lifecycle/transcript-delivery outcomes through Laravel instead of touching SQL. Terminal-state and outbox rules match the public provider webhook. Needed only for that voice architecture. |
+| `POST /internal/v1/voice-sessions/{session}/events` | Allows the standalone Vapi harness to commit normalized, versioned voice lifecycle and transcript-delivery outcomes through Laravel instead of touching SQL. Laravel applies deduplication, monotonic terminal-state transitions, and any transcript-resource/outbox rules. |
 | `POST /internal/v1/tickets/{turn}/introspect` | Optional additional ticket inspection. It does not replace the mandatory turn claim or authoritative cancellation/budget checks at provider/effect boundaries. |
 
-The typed command families accepted by `POST /internal/v1/agent-actions` must eventually cover at least:
+Widget tools execute locally in the Pi or Vapi harness as validated presentation tools. They do not call `POST /internal/v1/agent-actions` merely to create or register a widget. The typed command families accepted by `POST /internal/v1/agent-actions` must eventually cover at least:
 
-- create pending widget;
 - select/pin preparation references with suitability rationale;
 - record/update resource processing;
 - propose evidence and claims with provenance;
@@ -378,7 +368,7 @@ This is an external correlation key, not a relational foreign key into Langfuse.
 |---|---|
 | `GET /.well-known/jwks.json` (Laravel) | Publishes current public verification keys so Node can verify short-lived turn tickets without possessing Laravel’s signing key. |
 | `POST /agent/v1/interactive/turns/{turn}/stream` (Node) | Verifies the signed ticket locally, then must claim/re-authorize its current turn version through Laravel before execution. It runs one request-scoped Pi activation, checks Laravel control at provider/effect boundaries, streams SSE, calls Laravel tools, checkpoints the completed session, and closes. |
-| `POST /agent/v1/voice/chat/completions` (Node, conditional) | Provider-facing streaming adapter only if the selected managed voice shell calls Pi through an OpenAI-compatible endpoint. |
+| Vapi tool server and callback endpoints (standalone voice harness) | Receive Vapi tool calls and lifecycle events, persist voice-session artifacts, return serialized widget JSON through Vapi client messages, and call only scoped Laravel business/event APIs. Exact provider paths remain an implementation contract. |
 | `/restate/*` (Node/internal) | Restate-registered handlers for autonomous workflows. The concrete paths belong to the Restate service definition, not the product API schema. |
 | `GET /health` on Laravel/Node/Restate ingress | Liveness/readiness checks that reveal no tenant or dependency secrets. |
 
@@ -437,7 +427,7 @@ Customer
     → Laravel authorizes, persists pending turn/input, returns turn_id + short JWT
 
 Browser
-  POST /agent/interactive/turns/{turn}/stream with Bearer ticket
+  POST /agent/v1/interactive/turns/{turn}/stream with Bearer ticket
 
 Node
   GET  /internal/interactive-turns/{turn}/projection
@@ -458,82 +448,93 @@ Browser reload/disconnect recovery
 
 If Node fails before a complete checkpoint, the partial stream is discarded; the client calls the retry endpoint.
 
-### 5.3 Widget render → confirm → resume
+### 5.3 Widget render → submit → continue
 
 ```text
-During a Node turn, model selects a registered widget tool
-  → TypeBox validates widget arguments
-  → widget tool calls POST /internal/agent-actions (create_widget)
-  → Laravel creates idempotent pending WidgetInstance
-  → tool returns canonical widget_id + safe public definition + terminate:true
-  → AgentHarness persists assistant tool call and tool result
-  → committed message_end is translated to a widget SSE event
+During a Pi turn, the model selects a registered widget tool
+  → TypeBox validates generated JSON
+  → harness executes the presentation-only tool with terminate:true
+  → AgentHarness persists the assistant tool call and final tool result/details
+  → after persistence, Node emits the widget JSON and
+    conversation/session/tool-call correlation over SSE
   → request closes
 
-Customer completes widget
-  POST /widgets/{widget}/submit
-    → Laravel authorizes, validates, atomically confirms
+Frontend
+  → validates and renders the registered first-party component
+  → owns the unconfirmed draft
+  → POSTs values/resources to the type-specific Laravel endpoint with
+    conversation_id, agent_session_id, tool_call_id, and idempotency key
 
-Frontend resumes
-  POST /conversations/{conversation}/turns with confirmed widget reference
-    → Laravel atomically sets widget.resumed_by_turn_id = newTurn
-    → a second tab receives the already-claimed turn instead of creating another
-  POST /agent/interactive/turns/{newTurn}/stream
+Laravel
+  → authorizes and performs type-specific domain validation
+  → idempotently commits domain data/resources
+  → returns the authoritative business result
+
+Frontend
+  POST /conversations/{conversation}/turns with Laravel's result
+  POST /agent/v1/interactive/turns/{newTurn}/stream
 
 Node
-  GET /internal/widgets/{widget}/submission
-  → appends a new widgetSubmission application/user message
+  → loads the session containing the original widget tool call/result
+  → appends Laravel's result as a new user/application message
   → Pi continues
 ```
 
-The widget submission is not a second result for the original tool call. On reload, `GET /sections/{section}/conversation` exposes a SQL-owned pending widget even if Node failed before recording its session checkpoint.
+No Laravel widget record, confirmation transition, continuation claim, or SQL widget-recovery path participates in this flow. A duplicate continuation request is controlled through the ordinary turn idempotency and concurrency rules.
 
-### 5.4 Document widget
+### 5.4 Document upload and submission
 
 ```text
-POST /widgets/{widget}/documents
+POST /sections/{section}/documents
   → upload records created; bytes uploaded
 [optional] POST /documents/{document}/upload-complete
   → object integrity checked; deterministic security/format processing queued
 GET /documents/{document} until the upload is accepted, or receive a Laravel event
-POST /widgets/{widget}/submit with accepted document IDs
-  → customer confirms the uploaded resources
-POST /conversations/{conversation}/turns with the confirmed widget
-  → continuation is explicitly claimed and started
+POST /sections/{section}/document-responses with accepted document IDs
+  → Laravel validates and commits the section/resource association
+POST /conversations/{conversation}/turns with Laravel's authoritative result
+  → a normal continuation turn starts
 
 Laravel outbox
   → starts Restate workflow for agentic classification/claim extraction
-  → workflow/resource IDs remain visible in document/widget status
+  → workflow/resource IDs remain visible in document status
 ```
 
-User upload confirmation does not inherently wait for expensive agentic extraction. If the next answer depends on extracted content, the agent renders progress/waiting state and resumes after the durable workflow; it does not hold a normal SSE turn open for minutes.
+Submitting accepted uploads does not inherently wait for expensive agentic extraction. If the next answer depends on extracted content, the agent renders progress/waiting state and resumes after the durable workflow; it does not hold a normal SSE turn open for minutes.
 
-### 5.5 Voice widget
+### 5.5 Standalone Vapi voice mode
 
 ```text
-POST /widgets/{widget}/voice-sessions
+POST /sections/{section}/voice-sessions
 POST /voice-sessions/{voiceSession}/browser-access
-  or POST /voice-sessions/{voiceSession}/phone-access
 
-After reload
-  GET /widgets/{widget}/voice-sessions
-  GET /voice-sessions/{voiceSession}
+Frontend
+  → starts the Vapi Web SDK with the same semantic section context used by Pi
+  → disables text input while voice mode is active
 
-Voice transport/provider runs conversation
-  → signed provider webhook OR Node voice coordinator event
+Vapi agent selects a registered widget tool
+  → Vapi calls the standalone voice harness
+  → harness validates and persists the tool call/result in the voice artifact
+  → harness returns the model-facing tool result to Vapi
+  → Vapi separately emits serialized widget JSON to the Web SDK as a
+    client tool-calls-result message
+  → frontend renders the same first-party widget used in Pi mode
+  → frontend submits to the relevant type-specific Laravel endpoint
+  → frontend adds Laravel's authoritative response to the active Vapi context
+  → Vapi continues
+
+Vapi lifecycle/transcript events
+  → signed Vapi webhook or normalized voice-harness event
   → Laravel deduplicates and monotonically applies events
-  → transcript becomes a Resource
-  → Laravel outbox starts a Restate extraction workflow
-  → Node proposes Evidence/Claims through Laravel actions
+  → final transcript becomes a Resource
+  → optional outbox-backed extraction proposes Evidence/Claims
 
-GET /voice-sessions/{voiceSession} until proposed values are ready
-POST /widgets/{widget}/submit
-  → customer confirms proposed result
-POST /conversations/{conversation}/turns with confirmed widget
-  → same explicit continuation claim as form/document
+After reload or mode switch
+  GET /sections/{section}/voice-sessions
+  GET /voice-sessions/{voiceSession}
 ```
 
-Browser and phone channels converge before confirmation: the same voice-session/resource/claim model is used regardless of transport. If voice is unavailable or declined, `POST /widgets/{widget}/switch-input-method` creates the allowed text/form path.
+Pi and Vapi retain different runtime/session formats; mode switching transfers a normalized semantic context rather than provider-native execution state. The MVP voice flow is browser-only through the Vapi Web SDK.
 
 ### 5.6 Autonomous retry and cancellation
 
@@ -599,23 +600,23 @@ The initial release does not require an attorney account or direct customer-atto
 | Customer portal identity | `PortalUser`, `PortalAuthController`, `VerifyPortalUser`, `portal_users` | The current single plaintext `api_token` has no expiry/rotation family and query-string tokens are accepted. Keep user records/roles if useful, but replace token handling with standard Laravel session/Sanctum-style auth and hashed, revocable credentials. |
 | Customer access relation | `portal_user_accesses` | It is tied to legacy `fdd_process_id`, not `brand_id`/engagement. Replace or migrate it to brand membership with policy-backed roles. |
 | Legacy portal websites/documents | `portal_websites`, `portal_documents`, corresponding `PortalController` methods | Migrate useful company URLs/files into Brand-scoped profile/resources. Their current `fdd_process_id` ownership and optional portal-user authorization cannot back the new product. |
-| Current onboarding JSON routes | `routes/api.php`, `Api/Onboarding/*` | Useful behavior and formatter examples, but routes are protected by one static application key rather than per-user tenant policies. They model profile/forms/interview blocks, not section chats/widgets. |
+| Current onboarding JSON routes | `routes/api.php`, `Api/Onboarding/*` | Useful behavior and formatter examples, but routes are protected by one static application key rather than per-user tenant policies. They model profile/forms/interview blocks, not section conversations and correlated type-specific submissions. |
 | Brand onboarding Livewire UI | `Livewire/Brand/*` | Reuse workflows and domain services, not server-rendered components, for a separate frontend/API architecture. |
 | Document upload/extraction code | `DocumentUploadService`, `DocumentTextExtractor`, `DocumentChunker`, `IngestDocumentJob` | Reuse only after hardening. Current code trusts client extensions, parses complex documents in-process, stores absolute local paths, and loses page/structure provenance. Add MIME/content validation, parser isolation/resource limits, object storage, scanning, and reliable locators. |
 | Website/FDD acquisition code | `FiledFddDownloader`, `OutreachScraper` | Reuse techniques only behind explicit URL normalization, DNS/IP and redirect revalidation, egress policy, response-size/type/time limits, and provenance. An agent tool allowlist alone is not SSRF protection. |
 | SQL knowledge graph | `kg_nodes`, `kg_edges`, `KnowledgeGraphService` | Useful transitional read model. It lacks durable evidence-to-claim provenance, confidence/confirmation, contradiction, and version semantics required by the ADRs. Do not make it the sole source of truth. |
 | Direct Laravel LLM services | `LlmJsonClient`, `KnowledgeExtractionService`, `OpsManualInterviewService`, `FddItemDrafter` | Retain prompts/domain logic where valuable, but model calls governed by the new harness should move behind Node/Pi policies and report results through Laravel actions. Avoid two unobserved agent runtimes. |
-| Founder/Ops voice interview rows | `founder_interview_sessions`, `ops_manual_interview_sessions` | Reuse the coverage/session ideas, but replace chapter/block-specific Vapi coupling with generic widget/voice-session/conversation resources. |
+| Founder/Ops voice interview rows | `founder_interview_sessions`, `ops_manual_interview_sessions` | Reuse the coverage/session ideas, but replace chapter/block-specific coupling with section/conversation-correlated Vapi voice-session resources. |
 | Pipeline progress fields | `FddProcess.processing_*`, `IngestedDocument.processing_*` | Reuse UI concepts, not the god-table pattern. Workflow/task/activation/action records should hold execution state. |
-| Phone-number pool | `phone_number_pool`, `PhoneNumberPoolService`, `phone_number_requests` | The lifecycle concept is valuable if phone voice ships, but the claim path needs one transaction plus a unique active-assignment invariant. Replace Vapi/FddProcess foreign keys with provider-neutral channel/session assignments. |
+| Phone-number pool | `phone_number_pool`, `PhoneNumberPoolService`, `phone_number_requests` | Outside the MVP browser-voice flow. Keep legacy-only or retire independently; do not connect it to the new voice-session API. |
 
 ### 6.3 Legacy or unrelated to this product flow
 
 | Existing capability | Decision |
 |---|---|
 | `FddProcess` as a second company/pipeline aggregate | Do not base new product state on it. It mixes legacy Vapi build progress, demo links, phone assignment, FDD settings, UMRs, and business profile. Keep an adapter/link during migration only. |
-| Vapi assistant prompt/model/memory ownership (`VapiAssistant`, `VapiDocument`, demo payloads) | Do not reuse for Pi-owned interactive agents. A selected voice provider should own transport concerns, not a second prompt/tool/memory system. |
-| Vapi call/customer history | Migrate/use as historical data if needed. Carry forward transcript/duration/provider-ID concepts into provider-neutral voice sessions/resources. |
+| Legacy Vapi assistant prompt/model/memory ownership (`VapiAssistant`, `VapiDocument`, demo payloads) | Do not reuse unchanged. The standalone voice harness owns the new versioned Vapi assistant configuration, tool protocol, and projection of shared section context. |
+| Vapi call/customer history | Migrate/use as historical data if needed. Carry forward transcript/duration/provider-ID concepts into the new section-correlated voice sessions/resources. |
 | Existing Vapi webhook controller | Do not expose unchanged. It lacks signature verification and retry-safe webhook processing and stores full provider payloads broadly. Reuse only the dispatcher concept. |
 | Attorney portal endpoints, links, and lawyer grants | Disable these active routes for the new launch and revoke/expire legacy access unless a separately approved legacy product still requires them. The spec says the attorney is not a v1 platform user. |
 | Leads, outbound SDR calling, prompt suggestions, and outreach reports | Unrelated to the new onboarding/review UX. Avoid coupling the new schema to them. |
@@ -633,7 +634,7 @@ This map prevents the new schema from quietly leaving business truth in both `Br
 | `FddProcess.fdd_jurisdiction`, `fdd_region`, `business_profile` | Map deliberately to Brand profile, engagement settings, and/or confirmed claims; do not retain two writable copies. |
 | `FddProcess.umrs` | Decompose/migrate into customer sections, structured claims, and deliverable fields as appropriate. |
 | `FddProcess.fdd_url`, filed/local PDF paths | Migrate to reference/customer resources and object locators with checksums/provenance. |
-| `FddProcess` Vapi assistant, prompt, phone, and demo fields | Keep legacy-only or retire; they do not configure Pi-owned conversations. |
+| `FddProcess` Vapi assistant, prompt, phone, and demo fields | Keep legacy-only or retire; they do not configure Pi conversations or the standalone Vapi harness. |
 | `portal_websites`, `portal_documents` | Migrate to Brand-scoped profile/resources before retiring their `fdd_process_id` APIs. |
 | One-per-Brand `ops_manuals` | Keep only if the product has one lifetime manual; otherwise migrate uniqueness/foreign keys to the selected engagement/deliverable version model. |
 
@@ -655,14 +656,14 @@ Maintain a route-by-route compatibility/decommission ledger during implementatio
 - No section-template/version/customer-snapshot model.
 - No Question Bank or generated customer-question model.
 - No engagement-level lifecycle separate from `Brand`.
-- No section/widget child conversations, turns, short-lived tickets, SSE, or blob session manifests.
-- No canonical widget lifecycle.
+- No section conversations, turns, short-lived tickets, SSE, or blob session manifests.
+- No harness/session-owned widget event protocol or correlated type-specific submission contract.
 - No evidence/claim/action/approval/workflow ledgers.
 - No Restate integration, workflow outbox, or cooperative cancellation.
 - No Langfuse integration or runtime-observability correlation on agent activations.
 - No human customer-team messaging/follow-up workflow.
 - No customer invitation/welcome/walkthrough API.
-- No provider-neutral browser voice flow.
+- No standalone Vapi browser voice harness or shared Pi/Vapi section-context projection.
 - No general billing/subscription domain was found; existing cost code is limited to outreach and Vapi/call metadata.
 
 ## 7. Candidate business tables and key attributes
@@ -679,14 +680,13 @@ These are candidate logical records, not final migrations. Existing table names 
 | `brand_profiles` | Website and current customer-facing profile projection. Do not use its JSON alone as evidence provenance. |
 | `industries` | Name, slug, system/custom status, classification metadata. |
 | `fdd_item_templates` | Industry/item drafting content. Keep distinct from onboarding section templates. |
-| `ingested_documents` | Brand, uploader/source, widget/resource reference, original name, object key, mime/size/checksum, scan/processing state, classification, error, timestamps. |
+| `ingested_documents` | Brand, uploader/source, section/question/conversation/session/tool-call correlation, resource reference, original name, object key, mime/size/checksum, scan/processing state, classification, error, timestamps. |
 | `document_chunks` | Document, customer, ordinal/page, content or secure content locator, extraction metadata. |
 | `extraction_runs` | Source, workflow/activation, extractor/prompt version, status, error, started/completed timestamps. |
 | `fdd_versions`, `fdd_item_versions` | Deliverable version/item, content/field values/status/source references. |
 | `ops_manuals`, `ops_manual_chapters` | Deliverable/chapter versions and content; link to engagement and confirmed source claims if repeated engagements/manual versions are accepted. The current one-manual-per-Brand uniqueness must be reconciled first. |
 | `gap_reports` | Versioned coverage projection, generation time, source projection version. |
 | `audit_logs` | Customer, actor type/id, action, subject type/id, reason, redacted metadata, correlation/request ID, occurred time. |
-| `phone_number_pool`, `phone_number_requests` | Conditional: provider-neutral phone ID, E.164 number, status, cooldown, assignment/session, request criteria. |
 
 ### 7.2 Identity and customer access
 
@@ -716,23 +716,22 @@ These are candidate logical records, not final migrations. Existing table names 
 | `preparation_reference_selections` | Preparation workflow/customer, reference FDD/material, purpose, selected/pinned artifact version or checksum, suitability rationale, reused-vs-new origin, selecting activation/reviewer, timestamps. This preserves exactly which five FDDs/examples shaped a customer. |
 | `resources` | Generic customer/workflow resource: type (`website`, `document`, `transcript`, `registry`, `reference_fdd`, etc.), domain-record reference, URI/object key, checksum, title, captured time, provenance metadata, sensitivity/status. |
 | `evidence_records` | Customer, resource, locator/excerpt reference, normalized observation, extraction method/version, confidence, collected by activation/user, timestamps. Avoid duplicating large source text. |
-| `claims` | Customer, semantic key/type, structured value, status (`proposed`, `confirmed`, `rejected`, `superseded`), confidence, source section/question/widget, version/supersedes link, confirmer and timestamp. This is shared cross-section knowledge. |
+| `claims` | Customer, semantic key/type, structured value, status (`proposed`, `confirmed`, `rejected`, `superseded`), confidence, source section/question/domain response/resource, version/supersedes link, confirmer and timestamp. This is shared cross-section knowledge. |
 | `claim_evidence` | Claim/evidence relation, support/contradict role, weight/relevance, creator. |
 | `contradictions` | Customer, conflicting claim/evidence references, status, severity, resolution claim/reason/actor/time. |
 
 `kg_nodes`/`kg_edges` may remain as a generated search/read projection, but the records above supply the provenance and confirmation semantics required by the ADRs.
 
-### 7.5 Conversations, turns, sessions, and widgets
+### 7.5 Conversations, turns, and sessions
 
 | Candidate table | Key attributes and purpose |
 |---|---|
-| `conversations` | Customer, engagement, section or widget, type (`section`, `widget_child`), parent conversation, agent profile, status, session ID, active turn, last activity, optimistic version. Enforce one main conversation per section and one child conversation per widget. |
-| `conversation_turns` | Conversation, sequence, initiating user/application event, kind (`text`, `widget_submission`, retry), input content locator/hash as chosen, idempotency key, ticket JTI/version/expiry/revocation state, status, attempt count, replacement/original turn links, started/completed/interrupted times, failure class, checkpoint version. |
-| `agent_sessions` | Conversation or workflow, blob object key, format/schema version, checksum/etag, byte size, monotonically increasing session version, last complete turn, prompt/policy/runtime versions, checkpointed time, status. Update by expected version/CAS only. |
-| `widget_instances` | Customer/engagement/section/conversation, Pi tool-call ID, registered widget type/version, public definition and validation snapshot, status, idempotency key, confirmed value/resource references, creator/confirming user, confirmed time, `resumed_by_turn_id` (unique continuation claim), supersedes/superseded-by link, child conversation. Unique tool-call correlation within a conversation. |
-| `voice_sessions` | Widget/customer/conversation, channel, provider/transport identifiers, phone assignment/caller verification reference, separate transport/transcript/extraction/confirmation states, monotonic event/state version, terminal timestamp, replacement/supersession link, started/ended times, duration, transcript resource, extraction workflow, interruption/end reason, safe provider metadata. Enforce one active attempt/path per widget requirement. |
+| `conversations` | Customer, engagement, section, agent profile/context policy, status, active runtime mode, session references, active turn/call, last activity, and optimistic version. Enforce one product conversation per section. |
+| `conversation_turns` | Conversation, sequence, initiating user/application event, kind (`text`, `domain_result`, retry), input content locator/hash, originating session/tool-call correlation when applicable, idempotency key, ticket JTI/version/expiry/revocation state, status, attempt count, replacement/original turn links, started/completed/interrupted times, failure class, and checkpoint version. |
+| `agent_sessions` | Conversation or workflow, runtime type (`pi`, `vapi`), blob object key, format/schema version, checksum/etag, byte size, monotonically increasing session version, last complete turn/call boundary, prompt/policy/runtime versions, checkpointed time, and status. Widget calls/results live in this artifact. Update locators by expected version/CAS only. |
+| `voice_sessions` | Customer, section/question, conversation, agent-session/tool-call correlation, Vapi browser call/transport identifiers, separate transport/transcript/extraction/result-publication states, monotonic event/state version, terminal timestamp, started/ended times, duration, transcript resource, machine-extracted proposal reference, extraction workflow, interruption/end reason, and safe provider metadata. User-edited drafts remain frontend-only. |
 
-Normal agent messages and tool results remain in the complete session object. Do not add a token-delta table. Human review messages use separate SQL tables below.
+Normal agent messages and widget tool calls/results remain in the complete session object. Do not add token-delta or separate SQL widget tables. Human review messages use separate SQL tables below.
 
 ### Execution-record ownership and cardinality
 
@@ -770,8 +769,8 @@ Restate’s journal remains in Restate and is not duplicated into these tables.
 
 ## 8. Decisions that must be closed before the exact API schema
 
-1. **Widget resumption:** this catalog adopts the corrected flow from `04/.../07-widget-loop-patch.md`: browser submits to Laravel, then one new turn atomically claims the widget. The main ADR still labels the full flow as a TODO and should be updated to match.
-2. **Voice architecture:** Vapi, another managed shell, or an owned transport/STT/TTS pipeline remains undecided. Keep product tables and Laravel endpoints provider-neutral. Browser voice is required by the spec; phone is described as “ideal” but a deferred draft says phone is not considered.
+1. **Widget ownership is decided:** generated widget JSON and tool results live in the agent session artifact; the frontend owns rendering and drafts; Laravel owns only correlated type-specific domain submissions; continuation is a normal new Pi turn or an update to the active Vapi context.
+2. **Voice implementation details:** the browser-only MVP uses a standalone Vapi harness rather than Vapi as a shell around Pi. Exact assistant configuration, tool/callback contracts, context projection limits, artifact retention, and soft-wait behavior while a widget is open still require a focused implementation design.
 3. **Final documents:** the specification says both that v1 delivery is outside the platform and that admins can upload/manage final documents, while its opening summary says documents are shared through the platform. Final-document endpoints are therefore decision-gated; external handoff/delivery receipts are still required operationally.
 4. **Session/blob owner:** choose object storage and whether Node writes objects directly then registers locators, or sends checkpoint content through Laravel. Authorization, checksum, and monotonic CAS/version semantics are needed either way.
 5. **Customer identity migration:** decide whether to retain separate `users` and `portal_users` or converge on one authenticatable model. Do not preserve plaintext/query-string portal tokens, and migrate mandatory `brands.user_id` ownership before customer memberships launch.
@@ -789,11 +788,11 @@ Restate’s journal remains in Restate and is not duplicated into these tables.
 1. Identity/membership/invitation and policy boundaries.
 2. Brand ownership migration + chosen lifecycle aggregate + customer-section snapshot (and template versions only if that scope is accepted).
 3. Conversation/turn/session metadata and short-lived ticket contract.
-4. Generic canonical widget lifecycle, then structured-form and document widgets.
+4. Type-specific structured-response and document-resource endpoints, including their conversation/session/tool-call correlation contract.
 5. Resource/evidence/claim/action ledgers and internal projection/action endpoints.
 6. Workflow/outbox/activation/approval records and Restate kickoff/cancellation.
 7. Langfuse trace correlation on activation records.
 8. Admin progress/history/knowledge views.
 9. Review messaging, follow-ups, and immutable exports.
-10. Provider-neutral voice records; implement provider-specific routes only after the voice decision.
+10. Voice-session resources and standalone Vapi harness integration after the focused voice implementation design.
 11. Final-document delivery only after its v1 scope contradiction is resolved.

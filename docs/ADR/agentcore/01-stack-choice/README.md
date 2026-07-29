@@ -11,6 +11,7 @@ This architecture decision record details framework choice and rationale regardi
   - Action authorization & execution 
   - Deeper integration with our infrastructure 
 - **abandon MCP Apps** in favor of custom widgets (see `04-interactive-agents/`)
+- pin a working version of both `pi-agent-core` and `pi-ai` and use them.
 
 `pi-agent-core` slightly compromises initial time to feature compared to other agent platforms like Mastra or LangGraph because we need to build a thin domain-specific runtime around it tailored to our use case.
 
