@@ -11,15 +11,17 @@
 
 ### Product and API planning
 
-- [`docs/ADR/specs/spec.md`](docs/ADR/specs/spec.md) — Core product behavior: onboarding, section conversations, widgets, shared structured knowledge, review, and admin workflows.
+- [`docs/ADR/specs/spec.md`](docs/ADR/specs/spec.md) — Core greenfield product behavior and approved MVP scope: preparation/onboarding, Pi and browser-Vapi section conversations, widgets, shared structured knowledge, external review coordination, polling-compatible admin inspection, and external final-document delivery.
 - [`docs/ADR/specs/FDD Items - Optimal Knowledge Ingestion.md`](docs/ADR/specs/FDD%20Items%20-%20Optimal%20Knowledge%20Ingestion.md) — Item-by-item FDD data requirements and preferred acquisition methods.
-- [`docs/ADR/laravel-api/README.md`](docs/ADR/laravel-api/README.md) — Proposed Laravel capability/data-model catalog with SQL-backed ordered conversation events, deferred-for-MVP derived session artifacts, correlated type-specific submissions, and no Laravel-owned widget lifecycle; it is a planning baseline, not a finalized API schema.
+- [`docs/ADR/laravel-api/README.md`](docs/ADR/laravel-api/README.md) — Approved greenfield Laravel API/data-ownership ADR and index: one customer onboarding lifecycle for MVP, Laravel-only SQL/business truth, Node-owned Pi/Vapi harnesses, external review coordination, and no generic widget lifecycle.
+- [`docs/ADR/laravel-api/mvp-apis.md`](docs/ADR/laravel-api/mvp-apis.md) — Approved MVP endpoint catalog with explicit Laravel/Node/Vapi/Restate/Langfuse ownership, HMAC-authenticated Vapi assistant callbacks separated from model-selected tool routes, annotated UX/data flows, and greenfield SQL table/index design.
+- [`docs/ADR/laravel-api/post-mvp-proposed-endpoints.md`](docs/ADR/laravel-api/post-mvp-proposed-endpoints.md) — Deferred, unapproved endpoint families for review messaging, account operations, realtime updates, curation/admin consoles, advanced documents, deliverables, and later voice/storage extensions.
 
 ### AgentCore architecture
 
 - [`docs/ADR/agentcore/README.md`](docs/ADR/agentcore/README.md) — AgentCore ADR map and recommended reading order.
 - [`docs/ADR/agentcore/01-stack-choice/README.md`](docs/ADR/agentcore/01-stack-choice/README.md) — Node/TypeScript, Pi Agent Core/Pi-AI, and thin Foundry-owned harness decisions.
-- [`docs/ADR/agentcore/02-agentcore-durable-architecture/README.md`](docs/ADR/agentcore/02-agentcore-durable-architecture/README.md) — Laravel/Node/Restate ownership, bounded activation durability, SQL-authoritative cooperative persistence, deferred conversation snapshots, cancellation, and interactive SSE design.
+- [`docs/ADR/agentcore/02-agentcore-durable-architecture/README.md`](docs/ADR/agentcore/02-agentcore-durable-architecture/README.md) — Greenfield Laravel/Node/Restate ownership, bounded activation durability, SQL-authoritative cooperative persistence, deferred conversation snapshots, cancellation, and approved interactive SSE route design.
 - [`docs/ADR/agentcore/03-agent-telemetry/README.md`](docs/ADR/agentcore/03-agent-telemetry/README.md) — Langfuse trace boundaries, Pi event mapping, and separation between observability and authoritative application state.
 - [`docs/ADR/agentcore/04-interactive-agents/README.md`](docs/ADR/agentcore/04-interactive-agents/README.md) — Harness-executed widget tools with SQL-backed transcript events, frontend-owned rendering/drafts, type-specific Laravel submissions, Pi SSE and Vapi SDK delivery, and the decision not to use MCP Apps.
 - `docs/ADR/agentcore/05-autonomous-harness-design/` — Placeholder for the autonomous harness design.

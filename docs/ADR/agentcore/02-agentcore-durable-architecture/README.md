@@ -1,7 +1,6 @@
 # Proposed architecture integration with backend & frontend 
 
-This architecture decision record details runtime architecture, durable execution design for autonomous, longer running workflows, and the
-rationale detailing designing and building the agent runtime taking into account Foundry's existing core Laravel backend and Next frontend.
+This architecture decision record details runtime architecture, durable execution design for autonomous, longer running workflows, and the rationale detailing how the agent runtime integrates with Foundry's MVP Laravel product backend and frontend.
 
 ## Decisions 
 
@@ -19,7 +18,7 @@ rationale detailing designing and building the agent runtime taking into account
 
 ## Goals 
 
-- Integrate into the existing backend as seamlessly as possible without requiring 
+- Integrate cleanly with a MVP Laravel business backend with the smallest amount of endpoints without duplicating its business rules or SQL access in Node.
 - Implement durable execution for the long running workflows (must).
 - Be able to implement evals and telemetry into the system easily.
 - Support both autonomous and interactive agents without drawbacks.
@@ -410,14 +409,14 @@ Node → Laravel cooperative updates/business actions
 
 Restate only controls the handlers explicitly registered behind its ingress, and does not intercept every endpoint exposed by the Node runtime, so an ordinary endpoint can bypass Restate entirely and work non-intrusively to achieve this proposed model.
 
-Example route separation:
+route separation (shown with example routes not real implemented route endpoints):
 
 ```text
 Internal:
 POST /restate/*                         Restate → Node only
 
 Public through reverse proxy:
-POST /agent/chat/turns/{turnId}/stream  Browser → Node with JWT
+POST /agent/v1/interactive/turns/{turnId}/stream  Browser → Node with JWT
 ```
 
 Separation of concerns on the Node server:
@@ -478,7 +477,7 @@ But not the same lifecycle management, same API surface, and resources/scopes/ac
 
 ```text
 1. Frontend → Laravel
-   POST /api/chat/start
+   POST /api/v1/conversations/{conversationId}/turns
 
 2. Laravel
    • authenticates user
@@ -487,7 +486,7 @@ But not the same lifecycle management, same API surface, and resources/scopes/ac
    • returns short-lived signed turn ticket
 
 3. Frontend → reverse proxy → Node
-   POST /agent/chat/turns/{turnId}/stream
+   POST /agent/v1/interactive/turns/{turnId}/stream
    Authorization: Bearer <ticket>
 
 4. Node

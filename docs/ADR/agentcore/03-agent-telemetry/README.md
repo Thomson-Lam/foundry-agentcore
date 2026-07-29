@@ -16,9 +16,11 @@
 
 Telemetry & the corresponding actions revolved around it are split into 3 types, which we should integrate with the admin dashboard and serve for production runtime monitoring, debugging, and in the future, evals:
 
-1. **Runtime execution telemetry** — agent, turn, LLM, and tool execution lifecycle. Stored in application SQL through Node → Laravel cooperative updates.
-2. **Runtime guardrails** — stopping, budgets, authorization, failure handling, and related runtime controls.
-3. **Domain-specific telemetry/actions** — product-specific actions and outcomes used for evaluation and production monitoring.
+1. **Runtime execution telemetry** — detailed agent, turn, LLM, and tool execution lifecycle stored in Langfuse. Laravel SQL stores only authoritative activation status/summaries, ordered finalized conversation events, and immutable Langfuse correlation IDs.
+2. **Runtime guardrails** — stopping, budgets, authorization, failure handling, and related runtime controls stored/enforced through Laravel, Node, and Restate according to ownership.
+3. **Domain-specific telemetry/actions** — product-specific authoritative actions and outcomes stored through Laravel; future evaluation extensions remain separate.
+
+(4.) Does not really count as telemetry, but for the MVP, the full session history is stored in SQL.
 
 **Only item 1 is covered in this doc. See `06-[WIP]-agent-evals-tel-extensions/` for extensions to telemetry design after basic runtime telemetry is built (deferred for MVP for the time being).
 
@@ -29,7 +31,8 @@ Telemetry & the corresponding actions revolved around it are split into 3 types,
 | **Langfuse** | Detailed runtime observability: traces, generations, tool calls, latency, tokens, costs, errors. |
 | **Laravel cooperative updates** | Authoritative product/execution state: running/completed/failed, cancellation, budgets, checkpoints, authorization, and idempotent effects. |
 | **Restate** | Durable autonomous workflow cursor, retries, waiting, and signals. |
-| **Blob storage** | Complete agent sessions and conversation content. |
+| **Application SQL** | Authoritative finalized normalized conversation messages/tool events and active recovery sequence. |
+| **Blob storage** | Documents, transcripts when needed, reference resources, and exports. SQL-derived normalized conversation snapshots are deferred until post-MVP. |
 
 Langfuse tracing should include: 
 
@@ -46,13 +49,7 @@ Laravel cooperative updates should include:
 
 Laravel should also avoid copying prompts and responses merely for monitoring. 
 
-Session blob should include the actual content for detailed inspection: 
-
- ```text
-   complete conversation, prompts, assistant messages, tool calls/results
- ```
-
-NOTE: this is only a draft suggestion and should not dictate how we separate things from now on.
+For the MVP, conversation history/session content is read from SQL as specified in `02-agentcore-durable-architecture/`.  
 
 ### rationale for Langfuse 
 
@@ -78,8 +75,11 @@ Node agent runtime
 │   └── Laravel internal APIs
 ├── Autonomous durability
 │   └── Restate
-└── Complete sessions
+├── conversation/product state snapshots (turn based convos, business data)
+│   └── Laravel → application SQL
+└── Large product artifacts (deferred)
     └── Blob storage
+        (SQL-derived conversation snapshots, deferred)
 ```
 
 ### Langfuse trace boundaries
