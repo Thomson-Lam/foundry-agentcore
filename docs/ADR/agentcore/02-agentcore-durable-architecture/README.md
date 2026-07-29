@@ -14,6 +14,8 @@ rationale detailing designing and building the agent runtime taking into account
   - autonomous workflow - use Restate to make the core bounded ReAct agent runner durable
 - The durable platform should wrap **bounded agent activations**, not try to checkpoint Pi’s model stream or internal reasoning after every token.
 - For autonomous workflows, the backend kicks off to the agent runtime; for interactive agents, auth is done via JWT ephemeral token assigning and validation, and responses are streamed directly between the frontend to the agent runtime.
+- (deferred) we will use blob storage for `.json` log persistence after the initial MVP is complete, and decide on transition to blob storage policy based on TTL.
+- completely avoid overcomplicating the product with a dedicated tool registry table; we have 2 agent modes and setting this scope on the Node runtime is more than enough
 
 ## Goals 
 
@@ -32,8 +34,8 @@ flowchart TB
     subgraph Product["Foundry product application"]
         Frontend["Next frontend<br/>admin dashboard and customer UI"]
         Laravel["Laravel backend<br/>authorization, business rules,<br/>workflow/conversation projections,<br/>evidence/claim/action ledgers"]
-        AppDB[("Application SQL<br/>domain source of truth<br/>and Langfuse trace correlation")]
-        SessionBlob[("Session blob storage<br/>complete agent sessions")]
+        AppDB[("Application SQL<br/>domain and conversation source of truth<br/>and Langfuse trace correlation")]
+        SessionBlob[("Object storage<br/>large resources and exports;<br/>conversation snapshots deferred for MVP")]
     end
 
     subgraph Execution["Agent execution"]
@@ -55,8 +57,8 @@ flowchart TB
     Browser -->|"interactive turn SSE with Laravel-issued JWT"| Node
 
     Laravel -->|"Laravel-only application DB access"| AppDB
-    Node -->|"cooperative state updates and business actions"| Laravel
-    Node -->|"session checkpoint read/write"| SessionBlob
+    Node -->|"semantic conversation updates and business actions"| Laravel
+    Laravel -->|"resource storage and exports;<br/>conversation snapshots deferred for MVP"| SessionBlob
 
     Laravel -->|"start, signal or cancel autonomous workflow"| Restate
     Restate -->|"invoke bounded autonomous activation"| Node
@@ -83,6 +85,7 @@ Laravel
 ├── Creates WorkflowInstance
 ├── Owns authorization and business rules
 ├── Owns resources/evidence/claims/actions
+├── Owns and records conversation events (MVP)
 ├── Exposes internal projection and command APIs
 ├── Records cancellation request
 └── Starts/signals/cancels durable workflow
@@ -107,39 +110,46 @@ Node
 - The durable platform decides what execution should resume.  
 - Node connects those responsibilities as the dumb executor without owning the product database, because we should separate the agentic application from the business logic.
 
-TODO: Decide on blob storage solution with Jef.
+We will defer the blob storage and syncing to blob storage to post-MVP; object-storage provider remains to be selected. It is for holding immutable long term snapshots by syncing from SQL for long term usage/data retention.
 
-3 different types of outputs are produced from this architecture:
+Four different types of outputs are produced from this architecture:
 
-1. durable execution journal maintained by Restate for crash proof durable execution of autonomous workflows. 
-2. Runtime Execution Telemetry (see `03-agent-telemetry/`)
-3. domain data - customer resources, evidence, claims, approvals, workflow statuses for both autonomous and interactive agents.; deferred for MVP
-4. The full session data - for both autonomous workflows and chat agents 
+1. Durable execution history maintained by Restate for crash-proof autonomous workflows.
+2. Runtime execution telemetry maintained according to `03-agent-telemetry/`.
+3. Product state in application SQL: customer resources, evidence, claims, approvals, workflow status, and ordered finalized conversation events.
+4. Immutable artifacts in object storage: recordings, documents, oversized tool outputs, and product exports. SQL-derived conversation-session snapshots are **(deferred for MVP)**.
 
 | Event category | Destination | Examples |
 |---|---|---|
-| **Runtime execution telemetry (2)** | Node -> Laravel -> DB | text deltas, thinking updates, tool progress |
+| **Runtime execution telemetry (2)** | Node -> Langfuse | model and tool observations, usage, failures, scores |
 | **Durable-platform execution history (1)** | Restate | activation started, retry scheduled, timer fired, cancellation received |
-| **Product-domain audit events (3)** | Node -> Laravel -> database | claim proposed, evidence recorded, action authorized, confirmation requested |
-| **Full session data (4)** | Node (-> Laravel (TBD) ->) blob storage | the full conversation and session history of a chat agent |
+| **Conversation Events (recent sessions) (3)** | Node -> Laravel -> application SQL | finalized messages, widget tool calls/results, claim proposed, evidence recorded, action authorized |
+| **Session logs (older sessions) (4)** | Laravel resource/export workers -> blob/object storage | recording, document, product export; normalized conversation snapshot **(deferred for MVP)** |
 
-### Storage Architecture Design 
+### Storage Architecture Design
 
-We put application data that is frequently queried such as user data, runtime execution telemetry data (under the assumption that we will build simple telemetry to monitor execution for the time being until there is a need to migrate both DB and UI/application code for telemetry to somewhere else) into the SQL DB and complete serialized sessions in blob/document storage (TBD).
+Application SQL is authoritative for structured, active, queryable state. This includes finalized user/application/assistant messages, validated tool calls and results, turn status, and the domain records produced by tools. Cooperative updates occur only at safe semantic boundaries, not for every token delta or partial reasoning update.
 
 ```text
 Node agent runtime
-├── Existing Pi hooks/lifecycle boundaries
-│   └── POST application-defined trace payloads to Laravel
-│       └── SQL
-│
-└── Complete serialized Pi session
-    └── Blob/document storage
+└── POST idempotent finalized events/actions to Laravel
+    └── SQL transaction
+        ├── append ordered conversation/domain events
+        └── advance turn/conversation version
+
+Laravel conversation snapshot worker --> blob storage **(deferred for MVP)**
+└── read conversation events through a fixed sequence
+    └── write immutable compressed JSON/JSONL artifact
+        └── register object key, checksum, format and covered sequence in SQL
 ```
 
-- **SQL**: At the existing lifecycle boundaries—agent start/end, model request, tool call, failure—the Node runtime creates its own payload and POSTs it to Laravel. We are not persisting raw Pi event objects or translating the streamed events; we are also not adopting OTel and Phoenix, or a completely separate (in both code and production deployment) telemetry pipeline. The goal is to build lightweight and simple but closely integrated telemetry into the MVP infrastructure. One run query followed by its ordered events produces the execution trace, and no tables per model/tool/event type and no complex joins.
-  - **constraints**: Use an idempotent event ID or unique `(run_id, sequence)` because cooperative updates may be retried.
-- We can store the complete (and large) serialized session as one opaque document, ie. `sessions/{session_id}.json`, which contains the full ordered conversation/session history in the format required to restore or display it, with SQL only storing the locator/key for the file.
+**DEFERRED**: The Laravel worker should build each session log from ordered SQL conversation events to save to blob storage. Object keys should identify immutable revisions, while SQL records the current locator and checksum; object listing is never used to determine the latest version.
+
+**DEFERRED**: Redis for caching recent memory to prevent big JOINs every user message.
+
+Large binary or oversized values are written to object storage through the application resource flow and represented in SQL by a checked resource reference. 
+
+Runtime observability and logs are in `03-agent-telemetry/`; this is purely for full session history.
 
 ## Restate Durable Execution Specifications for autonomous workflows
 
@@ -278,8 +288,8 @@ The Node agent runtime should therefore be operationally stateless between activ
 authoritative state remains outside the agent:
 
 - Restate owns the durable workflow cursor, retries, timers, and cancellation.
-- Laravel owns resources, evidence, claims, tasks, actions, approvals, and workflow projections.
-- Optional agent checkpoints preserve the last completed turn or transcript reference.
+- Laravel owns resources, evidence, claims, tasks, actions, approvals, workflow projections, and session events.
+- Session recovery reads SQL state. 
 - Side-effecting tools use idempotent, journaled actions through the business backend.
 
 On recovery, the runner does not restore the previous Agent object. It creates a new bounded agent from the latest state updated/synced in the backend and (when possible) the
@@ -306,12 +316,12 @@ runtime Agent instance.
 Cooperative persistence provides recovery at safe semantic boundaries:
 
 - Completed actions are journaled before and after their effects.
-- Completed turns may be checkpointed through the business backend.
+- Finalized messages and tool calls/results are appended through Laravel with idempotent event IDs.
+- Completed turns are checkpointed and appended to SQL through the cooperatie update mechanism.
 - Cancellation and budget state are checked between turns and actions.
-- An interrupted activation is re-entered from the latest durable projection.
+- An interrupted activation is re-entered from the latest durable projection and the stored event sequence in SQL.
 
-This does not guarantee byte-for-byte continuation of an interrupted provider response. At worst, the current incomplete turn may need to be regenerated, but this means we can produce the same persistence and resumption mechanism as with granular durable agents without the additional overhead and friction specified above. It does
-ensure that completed business work survives and that recovery does not depend on serializing ephemeral runtime state.
+This does not guarantee byte-for-byte continuation of an interrupted provider response. At worst, the current incomplete turn may need to be regenerated. It does ensure that completed business work and finalized conversation history survive, and that recovery does not depend on serializing ephemeral runtime state or atomically committing SQL and object storage together.
 
 ### **Session persistence for autonomous workflows**
 
@@ -340,8 +350,6 @@ Each bounded agent receives the following:
 - Prior failed attempts.
 - Permitted actions.
 - Budgets and policies.
-
-It does not need the complete conversational reasoning of earlier agents, so persistence is simply checkpointing, which will become a single line of code calling a function on the runner.
 
 ## 1. Autonomous workflow 
 
@@ -519,13 +527,9 @@ wait for next user input
 ```
 
 
-- That human-input boundary gives us a natural durable checkpoint. 
-- We should keep interactive turns request-scoped and persist their final state through Laravel rather than immediately placing Restate in the streaming path. 
-- using Restate for the interactive agents introduces diminishing returns like complications with streaming responses.
-
-Because most of what we do with the chat agent are more digestible and short running, we do not need 
-an entire durable execution infra platform. Durable execution for chat agents introduce diminishing returns, and 
-we should only make it Restate-backed when the turn itself must survive disconnection or process failure and cannot reasonably be restarted.
+- That human-input boundary gives us a natural durable checkpoint.
+- We should keep interactive turns request-scoped and transactionally append their events (messages and tool events) through Laravel rather than placing Restate in the streaming path.
+- Using Restate for interactive agents introduces diminishing returns such as complications with streaming responses. Because most of what we do with the chat agent are more digestible and short running, we do not need an entire durable execution infra platform. Durable execution for chat agents introduce diminishing returns, and we should only make it Restate-backed when the turn itself must survive disconnection or process failure and cannot reasonably be restarted.
 
 ```text
 Chat turn
@@ -588,7 +592,7 @@ The network overhead is unlikely to matter relative to LLM latency, and the cons
 
 ## 5. Cooperative Update Mechanism 
 
-The cooperative update mechanism is intended to update and sync application state between the ephemeral but durable agent runtime (the "dumb" actor) and our central business backend that authorized and orchestrated/kicked off a workflow or an interactive agent session. We also use this same underlying mechanism for lightweight telemetry; see `03-agent-telemetry/`.
+The cooperative update mechanism is intended to update and sync application (DB) and conversation state between the ephemeral agent runtime (the "dumb" actor) and the central business backend that authorized and orchestrated a workflow or interactive session. Check `03-agent-telemetry/` for runtime observability.
 
 Proposed flow:
 
@@ -628,11 +632,13 @@ The runner should check cancellation at either:
 
 Restate provides the durable delivery of the cancellation intent and Laravel provides authoritative business enforcement.
 
-### Considerations for scalability & Update Volume 
+Conversation persistence uses the same cooperative update mechanism but only for finalized semantic events:
 
-At most, we will have 10-50 internal API calls for the autonomous workflow, 
-and around 1 API call per minute for the interactive agent that implement the cooperative mechanism respectively.
+1. Node submits a batch with stable event IDs, the expected conversation version, and ordered sequence values.
+2. Laravel deduplicates the batch and atomically appends messages/tool events, advances the turn outcome, and updates the conversation version.
 
-**10–50 short internal API calls per autonomous workflow is not a Laravel scaling problem.** At agent speeds, that is a modest request rate. The important questions are payload size, transaction contention, idempotency, 
-and whether you are persisting at meaningful boundaries rather than per token. Which we take into consideration and only provide metadata to keep the backend in sync with both the interactive agent and the autonomous agent 
-running on the Node runtime. [reference](./references/restate-interactive-considerations-and-cooperative-mechanisms.md)
+### Considerations for scalability & Update Volume
+
+At most, we will have 10–50 internal API calls for the autonomous workflow and around one cooperative persistence call per minute for an interactive agent.
+
+**10–50 short internal API calls per autonomous workflow is not a Laravel scaling problem.** At agent speeds, this is a modest request rate. The important questions are payload size, transaction contention, idempotency, which we can address by batching finalized events when they belong to one turn or tool call. [reference](./references/restate-interactive-considerations-and-cooperative-mechanisms.md)

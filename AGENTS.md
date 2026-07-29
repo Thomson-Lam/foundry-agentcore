@@ -13,15 +13,15 @@
 
 - [`docs/ADR/specs/spec.md`](docs/ADR/specs/spec.md) — Core product behavior: onboarding, section conversations, widgets, shared structured knowledge, review, and admin workflows.
 - [`docs/ADR/specs/FDD Items - Optimal Knowledge Ingestion.md`](docs/ADR/specs/FDD%20Items%20-%20Optimal%20Knowledge%20Ingestion.md) — Item-by-item FDD data requirements and preferred acquisition methods.
-- [`docs/ADR/laravel-api/README.md`](docs/ADR/laravel-api/README.md) — Proposed Laravel capability/data-model catalog with correlated type-specific submissions and no Laravel-owned widget lifecycle; it is a planning baseline, not a finalized API schema.
+- [`docs/ADR/laravel-api/README.md`](docs/ADR/laravel-api/README.md) — Proposed Laravel capability/data-model catalog with SQL-backed ordered conversation events, deferred-for-MVP derived session artifacts, correlated type-specific submissions, and no Laravel-owned widget lifecycle; it is a planning baseline, not a finalized API schema.
 
 ### AgentCore architecture
 
 - [`docs/ADR/agentcore/README.md`](docs/ADR/agentcore/README.md) — AgentCore ADR map and recommended reading order.
 - [`docs/ADR/agentcore/01-stack-choice/README.md`](docs/ADR/agentcore/01-stack-choice/README.md) — Node/TypeScript, Pi Agent Core/Pi-AI, and thin Foundry-owned harness decisions.
-- [`docs/ADR/agentcore/02-agentcore-durable-architecture/README.md`](docs/ADR/agentcore/02-agentcore-durable-architecture/README.md) — Laravel/Node/Restate ownership, bounded activation durability, persistence, cancellation, and interactive SSE design.
+- [`docs/ADR/agentcore/02-agentcore-durable-architecture/README.md`](docs/ADR/agentcore/02-agentcore-durable-architecture/README.md) — Laravel/Node/Restate ownership, bounded activation durability, SQL-authoritative cooperative persistence, deferred conversation snapshots, cancellation, and interactive SSE design.
 - [`docs/ADR/agentcore/03-agent-telemetry/README.md`](docs/ADR/agentcore/03-agent-telemetry/README.md) — Langfuse trace boundaries, Pi event mapping, and separation between observability and authoritative application state.
-- [`docs/ADR/agentcore/04-interactive-agents/README.md`](docs/ADR/agentcore/04-interactive-agents/README.md) — Session-owned widget tool calls, frontend-owned rendering/drafts, type-specific Laravel submissions, Pi SSE and Vapi SDK delivery, and the decision not to use MCP Apps.
+- [`docs/ADR/agentcore/04-interactive-agents/README.md`](docs/ADR/agentcore/04-interactive-agents/README.md) — Harness-executed widget tools with SQL-backed transcript events, frontend-owned rendering/drafts, type-specific Laravel submissions, Pi SSE and Vapi SDK delivery, and the decision not to use MCP Apps.
 - `docs/ADR/agentcore/05-autonomous-harness-design/` — Placeholder for the autonomous harness design.
 - `docs/ADR/agentcore/06-[WIP]-agent-evals-tel-extensions/` — Placeholder for evaluation and extended telemetry design.
 - `docs/ADR/agentcore/07-[WIP]-backend-agentcore-auth-correspondence/` — Placeholder for backend/runtime authentication correspondence.

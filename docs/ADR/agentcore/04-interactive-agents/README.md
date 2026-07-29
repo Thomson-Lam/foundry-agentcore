@@ -4,18 +4,18 @@
 
 - Implement widgets as first-party components owned and handled by the frontend instead of using MCP Apps.
 - Defer a widget knowledge base because the initial widgets are simple and do not have enough meaningful variation to justify one.
-- Treat widget presentation as a regular agent tool call: the model generates JSON, the harness validates it, and the harness persists the assistant tool call and tool result in the conversation session before delivery.
+- Treat widget presentation as a regular agent tool call: the model generates JSON, the harness validates it, and Node persists the finalized assistant tool call and tool result as ordered conversation events through Laravel before delivery.
 - Use TypeBox for Pi widget-tool validation, which is already built into `pi-agent-core`.
 - The frontend **owns the widgets, rendering and unconfirmed draft state**. Laravel owns the type-specific business endpoints, validation, and domain records created when the user submits.
 - Pi delivers persisted widget JSON over SSE. In voice mode, the standalone Vapi harness returns a model-facing tool result while Vapi separately emits the serialized widget JSON to the Web SDK as a client `tool-calls-result` message.
 - Integrate Vapi as voice and treat it as an entirely separate harness from the text based (Pi) harness, rather than trying to force it through Pi.
 - Vapi is integrated through an additonal voice harness on the Node runtime as a voice agent, with the sole tradeoff that conversations are not turn based and are going to be a continuous stream to the Vapi agent, which is an inherent behavior of Vapi and is acknowledged in the architecture design.
-- Runtime telemetry records widget tool execution metadata, while the complete generated widget interaction remains in the agent session artifact.
+- Runtime telemetry records widget tool execution metadata, and actual widget data is stored in SQL through cooperative update for MVP. System/infra scaling and improvements are deferred.
 
 ## Goals
 
 1. Keep Laravel as the central backend for business logic without introducing a Laravel widget resource or generic widget lifecycle.
-2. Recover generated widgets from the durable agent session after page reloads, interrupted streams, and runtime failures; unconfirmed drafts remain frontend-owned.
+2. Be able to view widget interaction data from SQL after page reloads, interrupted streams, and runtime failures; unconfirmed drafts remain frontend-owned.
 3. Make completed interactions visible in conversation and admin history.
 4. Support assistance while a widget is open without treating unconfirmed values as application truth.
 5. Allow additional first-party widget types without changing the core chat architecture.
@@ -91,6 +91,7 @@ Node agent service
 ├── Pi Interactive Harness
 │   ├── Pi Agent Core
 │   ├── text turns
+    ├── save conversation-event through SQL 
 │   └── SSE widget delivery
 │
 └── Vapi Voice Harness
@@ -98,7 +99,7 @@ Node agent service
     ├── section-context adapter
     ├── Vapi tool handlers
     ├── widget JSON validation
-    ├── session-artifact persistence
+    ├── save conversation-event through SQL 
     └── Vapi callback endpoints
 ```
 
@@ -137,7 +138,7 @@ Separation of concerns, for both Pi and Vapi modes:
 |---|---|
 | Deciding a widget is needed | Agent/model |
 | Generating and validating widget JSON | Agent harness/tool |
-| Persisting generated widget interaction | Agent session artifact/blob |
+| Persisting widget interaction | Node through Laravel as ordered SQL conversation events |
 | Rendering and editing | Frontend |
 | Unconfirmed draft | Frontend |
 | Submission and business validation | Laravel |
@@ -155,9 +156,9 @@ User message
 → TypeBox validates the tool arguments
   → invalid: return a tool error to the model; send nothing to the frontend
   → valid: execute the presentation-only widget tool with terminate:true
-→ harness persists the assistant tool call and final tool result/details
-  in the agent session blob
-→ after persistence, the SSE adapter sends the widget JSON and its
+→ Node commits the finalized assistant tool call and validated tool result
+  through Laravel as SQL conversation events
+→ after the SQL commit, the SSE adapter sends the widget JSON and its
   conversation/session/tool-call correlation to the frontend
 → request ends
 
@@ -173,7 +174,7 @@ User submits
 → Laravel authorizes, performs type-specific validation, commits domain data,
   and returns the authoritative business result
 → frontend obtains a new turn ticket and starts a new Pi turn carrying that result
-→ Node loads the session containing the original widget tool call/result
+→ Node loads conversation history containing the original widget tool call/result through Laravel -> SQL
 → Node appends the Laravel result as a new user/application message
 → Pi continues
 ```
@@ -187,7 +188,7 @@ The Vapi harness uses the same generated widget JSON and frontend registry throu
 ```text
 Vapi model selects a registered widget tool and generates JSON
 → Vapi calls the tool on the standalone voice harness
-→ voice harness validates and persists the tool call/result in its session artifact
+→ voice harness validates the tool call/result and writes to SQL
 → voice harness returns the model-facing tool result to Vapi
 → Vapi separately emits the serialized widget JSON to the Web SDK as a
   client tool-calls-result message
@@ -304,7 +305,7 @@ interface SectionAgentContext {
 The user starts off in Pi (text) mode, and requests voice mode. The Node runtime then:
 
 1. Completes/checkpoints the active Pi turn.
-2. Reads the section’s Pi session artifact.
+2. Reads the section’s SQL conversation history.
 3. Produces a Vapi-compatible context projection:
    - Section instructions.
    - Current task/question.
@@ -322,9 +323,8 @@ Because the default is Pi mode, we can always be sure that when this transition 
 
 1. End or checkpoint the Vapi call.
 2. Obtain finalized Vapi transcript/messages.
-3. Persist the voice session artifact.
-4. Normalize completed voice exchanges and widget interactions.
-5. Inject those into the next Pi turn as application/voice conversation messages or as a bounded context projection.
+3. Normalize and save voice exchanges and widget interactions through Laravel to SQL.
+4. Inject the normalized SQL history into the next Pi turn as application/voice conversation messages or as a bounded context projection.
 
 Pi does not need Vapi's raw provider-specific tool message structures, and only needs the semantics:
 
@@ -353,13 +353,11 @@ Structure:
 ```text
 Customer
 ├── SectionConversation A
-│   ├── Pi session artifact
-│   ├── Vapi call artifacts
+│   ├── session saved to SQL as conversation events
 │   └── current context handoff cursor
 │
 ├── SectionConversation B
-│   ├── Pi session artifact
-│   ├── Vapi call artifacts
+│   ├── session saved to SQL as conversation events
 │   └── current context handoff cursor
 │
 └── Shared confirmed customer knowledge
@@ -374,10 +372,9 @@ Each section uses the same Pi/Vapi harness implementations with different:
 - Relevant customer knowledge.
 - Current progress.
 
-We retain widget interactions in two ways:
+We retain widget interactions as authoritative ordered SQL conversation events containing the finalized assistant tool call, validated tool result, and later authoritative domain result.
 
-1. The complete agent session record/transcript (`.json` or `.jsonl`).
-2. Telemetry addressed in `03`, with the exception of Vapi precise telemetry; only the tool calls of the Vapi agent can be recorded, not all of the agent traces.
+Telemetry in `03`; it records execution metadata and is not conversation persistence. Any normalized export is derived from SQL by Laravel and is not part of interactive-session recovery.
 
 The conversational order records the generated widget and later authoritative business result directly:
 
@@ -394,16 +391,16 @@ This lets us:
 - re-render a generated widget after reload by replaying its persisted tool result;
 - display the widget tool output and subsequent domain result in conversation history;
 - correlate a submission using conversation ID, agent session ID, and tool-call ID;
-- restore the conversation from the last complete runtime checkpoint;
+- restore the conversation from the last SQL event sequence;
 - show the same interaction in the admin history; and
 - continue the agent from Laravel's response without querying a widget record.
 
 This means:
 
 1. The frontend owns an unfinished draft. It remains local and ephemeral unless the frontend deliberately stores it locally.
-2. On reload, the client obtains the session transcript and interprets persisted widget tool results through the registered frontend component.
-3. Laravel persists real resources and domain records—such as documents, voice sessions, answers, and claims—independently of widget presentation.
-4. The final submitted Widget to Laravel is persisted as the input to the continuation, preserving the completed interaction in agent history.
+2. On reload, the client obtains conversation history from Laravel and frontend can render previous submitted widgets. 
+3. Laravel persists the transcript/session history without owning a generic widget lifecycle, and separately persists real resources and domain records such as documents, voice sessions, answers, and claims.
+4. The final submitted widget result is persisted as the input to the continuation, preserving the completed interaction in agent history.
 
 ### rationale for session persistence 
 
@@ -494,5 +491,5 @@ A self-owned widget system keeps rendering inside the first-party frontend while
 
 We have simple UI for the initial product and that owning the full widget within our application natively takes away all of the tradeoffs mentioned in MCP Apps. This means that our widgets will be first-party and will only work on our system (which is intended), and not having iframes will mean that the widgets share the same properties/security as the core product application, with the frontend controlling and reviewing all widget code directly instead.
 
-The harness owns widget tool execution and session persistence, while the frontend owns presentation and draft state. Laravel retains the ordinary business endpoints and validation rules required by each widget type; no generic Laravel widget lifecycle is added.
+The harness owns widget tool execution, Node commits finalized transcript events through Laravel, and the frontend owns presentation and draft state. Laravel retains the ordered conversation history as session turns/events plus the ordinary business endpoints and validation rules required by each widget type. Laravel does not manage widget cycle and should only care about the results of the widgets, not what each widget from the agent is and what they should look like; widgets are closely coupled to the agent and should stay that way. The only tradeoff is that we need to do 2 stage validation to ensure that the widgets' data submitted to Laravel through the frontend hook is of the right shape.
 
