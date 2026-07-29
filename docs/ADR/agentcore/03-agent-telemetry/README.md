@@ -1,10 +1,15 @@
 # Telemetry Design 
 
-**Proposal:** Do not integrate existing telemetry solutions such as OTel, Arize AI, Langfuse, or Pheonix. Build our own thin layer of telemetry integrated into our existing backend architecture and the cooperative update mechanism.
+## Summary 
+
+- Integrate Langfuse and deploy a Langfuse container accessed through an admin dashboard
+- Cleanly split telemetry and related concepts into runtime execution telemetry (managed by Langfuse), runtime guardrails (integrated into the harness directly), and a concise summary + domain specific action tracing (our thin wrapper/dashboard + cooperative update mechanism POST'ed to DB)
+- Use both cooperative update and Langfuse telemetry, because just Langfuse is not enough 
+- Do not integrate SSO provider auth for our own backend and Langfuse; use Langfuse's own built in auth for MVP because the feature is internal facing and we should prioritize MVP first before improving integration aspects between Langfuse and our admin dashboard such as auth
 
 **Rationale:**
 
-1. Langfuse has most of the features we need so we do not need to build our own telemetry and infra right off the bat; if we need more special harness telemetry later down the line (unlikely for our core product), we can simply use OTel instead. Langfuse will provide the best time to feature and test grounds for us without high investment cost.
+1. Langfuse has most of the features we need so we do not need to build our own telemetry and infra right off the bat; if we need more special harness telemetry later down the line (unlikely for our core product), we can simply use OTel instead. Langfuse will provide the best time to feature and test grounds for us without high investment cost. It is a springboard that we can use to achieve working telemetry the fastest, and for us to decide if we need to build our own down the line.
 2. `pi-agent-core` already exposes core events and hooks for said events inside the agent harness, we should instead build the minimal amount of telemetry that we need to review and store runtime execution tracing, rather than try to tack on a full telemetry framework with a learning curve that we do not fully own and need to serve separately.
 
 ## Types of Telemetry & Scope Clarification
