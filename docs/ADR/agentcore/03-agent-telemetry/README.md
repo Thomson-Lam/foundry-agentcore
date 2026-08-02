@@ -22,7 +22,7 @@ Telemetry & the corresponding actions revolved around it are split into 3 types,
 
 (4.) Does not really count as telemetry, but for the MVP, the full session history is stored in SQL.
 
-**Only item 1 is covered in this doc. See `06-[WIP]-agent-evals-tel-extensions/` for extensions to telemetry design after basic runtime telemetry is built (deferred for MVP for the time being).
+**Only item 1 is covered in this doc. See `07-[deferred]-agent-evals-tel-extensions/` for extensions to telemetry design after basic runtime telemetry is built (deferred for MVP for the time being).
 
 ### Separation of responsiblities 
 

@@ -24,9 +24,10 @@
 - [`docs/ADR/agentcore/02-agentcore-durable-architecture/README.md`](docs/ADR/agentcore/02-agentcore-durable-architecture/README.md) — Greenfield Laravel/Node/Restate ownership, bounded activation durability, SQL-authoritative cooperative persistence, deferred conversation snapshots, cancellation, and approved interactive SSE route design.
 - [`docs/ADR/agentcore/03-agent-telemetry/README.md`](docs/ADR/agentcore/03-agent-telemetry/README.md) — Langfuse trace boundaries, Pi event mapping, and separation between observability and authoritative application state.
 - [`docs/ADR/agentcore/04-interactive-agents/README.md`](docs/ADR/agentcore/04-interactive-agents/README.md) — Harness-executed widget tools with SQL-backed transcript events, frontend-owned rendering/drafts, type-specific Laravel submissions, Pi SSE and Vapi SDK delivery, and the decision not to use MCP Apps.
-- `docs/ADR/agentcore/05-autonomous-harness-design/` — Placeholder for the autonomous harness design.
-- `docs/ADR/agentcore/06-[WIP]-agent-evals-tel-extensions/` — Placeholder for evaluation and extended telemetry design.
-- `docs/ADR/agentcore/07-[WIP]-backend-agentcore-auth-correspondence/` — Placeholder for backend/runtime authentication correspondence.
+- [`docs/ADR/agentcore/05-interactive-agent-tools-and-context/README.md`](docs/ADR/agentcore/05-interactive-agent-tools-and-context/README.md) — Approved MVP interactive-agent capability boundary: three model-callable tools, one bounded Laravel context projection, Pi/Vapi behavior, confirmation authority, explicit non-tools, and acceptance criteria.
+- [`docs/ADR/agentcore/06-autonomous-harness-design/README.md`](docs/ADR/agentcore/06-autonomous-harness-design/README.md) — Proposed MVP autonomous preparation harness: fixed Restate task flow, three bounded Pi profiles, five governed tools, Laravel action/idempotency contracts, deterministic gates, retries, budgets, approval boundary, and explicit full-ingestion deferrals.
+- `docs/ADR/agentcore/07-[deferred]-agent-evals-tel-extensions/` — Deferred placeholder for evaluation and extended telemetry design.
+- `docs/ADR/agentcore/08-[deferred]-backend-agentcore-auth-correspondence/` — Deferred placeholder for backend/runtime authentication correspondence.
 
 Each completed AgentCore ADR may contain:
 

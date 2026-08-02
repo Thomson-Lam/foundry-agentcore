@@ -434,7 +434,7 @@ This model works fine if we:
  
 - Do not share one mutable `AgentHarness` instance between concurrent requests.
 - Restrict the Restate endpoint to Restate/internal traffic.
-- Validate JWT signature, expiry, audience, turn ID, conversation ID, tenant/user, and permitted scope at the interactive endpoint with proper auth (see `07-[WIP]-backend-agentcore-auth-correspondence/`).
+- Validate JWT signature, expiry, audience, turn ID, conversation ID, tenant/user, and permitted scope at the interactive endpoint with proper auth (see `08-[deferred]-backend-agentcore-auth-correspondence/`).
 - Keep all business actions and data flows going through Laravel for both surfaces.
 - Configure proxy timeouts and buffering correctly for SSE (networking config specification).
 - If sending a bearer JWT in an `Authorization` header, use streaming `fetch()` with SSE framing; native `EventSource` does not support arbitrary authorization headers.

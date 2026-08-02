@@ -11,6 +11,7 @@
 - Integrate Vapi as voice and treat it as an entirely separate harness from the text based (Pi) harness, rather than trying to force it through Pi.
 - Vapi is integrated through an additonal voice harness on the Node runtime as a voice agent, with the sole tradeoff that conversations are not turn based and are going to be a continuous stream to the Vapi agent, which is an inherent behavior of Vapi and is acknowledged in the architecture design.
 - Runtime telemetry records widget tool execution metadata, and actual widget data is stored in SQL through cooperative update for MVP. System/infra scaling and improvements are deferred.
+- The approved interactive-agent tool catalog, bounded context projection, authority rules, and explicit non-tools are specified in [`../05-interactive-agent-tools-and-context/README.md`](../05-interactive-agent-tools-and-context/README.md).
 
 ## Goals
 

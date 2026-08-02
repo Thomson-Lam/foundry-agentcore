@@ -29,6 +29,7 @@ For the MVP:
 - [`../agentcore/02-agentcore-durable-architecture/README.md`](../agentcore/02-agentcore-durable-architecture/README.md) — Laravel/Node/Restate ownership and durability.
 - [`../agentcore/03-agent-telemetry/README.md`](../agentcore/03-agent-telemetry/README.md) — Langfuse trace boundaries and activation correlation.
 - [`../agentcore/04-interactive-agents/README.md`](../agentcore/04-interactive-agents/README.md) — Pi/Vapi modes and first-party widget behavior.
+- [`../agentcore/05-interactive-agent-tools-and-context/README.md`](../agentcore/05-interactive-agent-tools-and-context/README.md) — Minimal interactive-agent tool catalog, bounded Laravel context projection, and capability exclusions.
 
 ## Server and trust-boundary map
 
